@@ -157,6 +157,24 @@ struct SlngxPresenter
     Clock::time_point lastReady{};
     bool haveLastReady = false;
 
+    // the pace (slngxPresenterPace): when the frame waiting was handed
+    // over, when the thread last finished one, and the last it took
+    Clock::time_point queuedAt{}, busyEnd{};
+    bool haveBusyEnd = false, haveTaken = false;
+    uint32_t lastTaken = 0;
+    // the frame taken last: how long it waited in the queue, and how long
+    // the thread waited for it (none known after a pause)
+    double takenQueuedMs = 0, takenIdleMs = 0;
+    bool takenIdleKnown = false;
+    // averaged: the time in the queue, the thread's wait for a frame and
+    // for its `ready`; whether the presenter sets the pace (paceGate)
+    double queuedAvgMs = 0, idleAvgMs = 0, readyWaitAvgMs = 0;
+    bool pacing = false;
+    uint32_t paceStreak = 0; // frames in a row that would turn the pace on
+    uint64_t pacedFrames = 0, paceTimeouts = 0;
+    // being destroyed: a pace under way returns
+    bool ending = false;
+
     std::thread thread;
 };
 
@@ -915,6 +933,43 @@ void skipFrame(SlngxPresenter* p, const SlngxPresentFrame& f, bool releaseSubmit
     p->stats.framesSkipped++;
 }
 
+// Under m, once a frame taken is ready: whether the presenter sets the pace,
+// so that slngxPresenterPace makes the next frame wait for it. It does when
+// the frames wait in its queue while their `ready` has come before it takes
+// them: the application could go faster than the presenter, and a frame
+// that reads its input early only waits in the queue. It no longer does
+// once the presenter waits for frames or for their `ready`: then the
+// application or its GPU sets the pace, and a wait before the input would
+// only slow it down. With the pace on, frames still wait in the queue (a
+// frame starts as the one before is taken) and the presenter for none, so
+// it stays on until the application falls behind. The averages cover about
+// ten frames; the margins keep a frame rate near the line from switching,
+// and the pace turns on only after ten frames in a row would have turned it
+// on: not before the averages (the frame interval's too, the pace's bound)
+// have settled after a start, and not at once again after it turned off
+// or a pace timed out.
+constexpr uint32_t kPaceStreak = 10;
+
+void paceGate(SlngxPresenter* p, double readyWaitMs)
+{
+    auto avg = [](double& a, double v) { a = a * 0.9 + v * 0.1; };
+    avg(p->queuedAvgMs, p->takenQueuedMs);
+    avg(p->readyWaitAvgMs, readyWaitMs);
+    if (p->takenIdleKnown)
+        avg(p->idleAvgMs, p->takenIdleMs);
+    if (p->pacing)
+    {
+        p->pacing = p->idleAvgMs <= 1.0 && p->readyWaitAvgMs <= 1.0;
+        p->paceStreak = 0;
+    }
+    else
+    {
+        const bool on = p->queuedAvgMs > 2.0 && p->idleAvgMs < 0.5 && p->readyWaitAvgMs < 0.5;
+        p->paceStreak = on ? p->paceStreak + 1 : 0;
+        p->pacing = p->paceStreak >= kPaceStreak;
+    }
+}
+
 void process(SlngxPresenter* p, const SlngxPresentFrame& f)
 {
     {
@@ -935,6 +990,7 @@ void process(SlngxPresenter* p, const SlngxPresentFrame& f)
     wi.semaphoreCount = 1;
     wi.pSemaphores = &f.ready;
     wi.pValues = &f.readyValue;
+    const auto taken = Clock::now();
     VkResult r = vkWaitSemaphores(p->dev, &wi, kReadyTimeoutNs);
     if (r != VK_SUCCESS)
     {
@@ -964,6 +1020,7 @@ void process(SlngxPresenter* p, const SlngxPresentFrame& f)
         p->halfAvgNs = halfNs;
         p->stats.presentHalfMs = (float)(halfNs / 1e6);
         remake = p->remake;
+        paceGate(p, std::chrono::duration<double, std::milli>(ready - taken).count());
     }
     // reports of earlier presents first: they free timing queue slots
     countShown(p);
@@ -1047,13 +1104,25 @@ void run(SlngxPresenter* p)
             f = p->queued.front();
             p->queued.pop_front();
             p->busy = true;
+            // for the pace: the frame's time in the queue, the thread's wait
+            // for it (a frame queued before the last one was done: none)
+            const auto now = Clock::now();
+            p->takenQueuedMs = std::chrono::duration<double, std::milli>(now - p->queuedAt).count();
+            p->takenIdleKnown = p->haveBusyEnd;
+            p->takenIdleMs =
+                p->haveBusyEnd ? std::max(0.0, std::chrono::duration<double, std::milli>(p->queuedAt - p->busyEnd).count()) : 0;
+            p->lastTaken = f.frame;
+            p->haveTaken = true;
         }
-        // a caller waiting to hand over the next frame can now
+        // a caller waiting to hand over the next frame can now, and a pace
+        // waiting for this frame to be taken
         p->cv.notify_all();
         process(p, f);
         {
             std::lock_guard<std::mutex> l(p->m);
             p->busy = false;
+            p->busyEnd = Clock::now();
+            p->haveBusyEnd = true;
         }
         p->cv.notify_all();
     }
@@ -1089,7 +1158,14 @@ VkResult drain(SlngxPresenter* p, std::unique_lock<std::mutex>& l)
 void teardown(SlngxPresenter* p)
 {
     {
-        // a Reflex sleep still waiting on this presenter's semaphore
+        // a pace under way returns at once
+        std::lock_guard<std::mutex> l(p->m);
+        p->ending = true;
+    }
+    p->cv.notify_all();
+    {
+        // a Reflex sleep still waiting on this presenter's semaphore, and
+        // a pace leaving
         std::unique_lock<std::mutex> l(gp);
         gpCv.wait(l, [] { return gSleepers == 0; });
     }
@@ -1606,6 +1682,7 @@ SL_NGX_EXPORT VkResult slngxPresent(SlngxPresenter* p, const SlngxPresentFrame* 
     if (VkResult r = refused(); r != VK_SUCCESS)
         return r;
     p->queued.push_back(*f);
+    p->queuedAt = Clock::now();
     p->stats.framesAccepted++;
     l.unlock();
     p->cv.notify_all();
@@ -1645,8 +1722,79 @@ SL_NGX_EXPORT void slngxPresenterResume(SlngxPresenter* p)
         std::lock_guard<std::mutex> l(p->m);
         p->paused = false;
         p->haveLastReady = false;
+        // the pace starts over: the frames before the pause say nothing
+        p->haveBusyEnd = false;
+        p->pacing = false;
+        p->paceStreak = 0;
+        p->queuedAvgMs = p->idleAvgMs = p->readyWaitAvgMs = 0;
     }
     p->cv.notify_all();
+}
+
+SL_NGX_EXPORT VkResult slngxPresenterPace(SlngxPresenter* p, uint32_t frame, uint64_t timeoutNs)
+{
+    {
+        std::lock_guard<std::mutex> l(gp);
+        if (!p || p != gPresenter)
+            return VK_ERROR_DEVICE_LOST;
+        gSleepers++; // Destroy and the presenter's end wait for it
+    }
+    VkResult r = VK_SUCCESS;
+    {
+        std::unique_lock<std::mutex> l(p->m);
+        if (p->lost)
+            r = VK_ERROR_DEVICE_LOST;
+        else if (p->pacing && !p->paused && !p->ending && p->failed == VK_SUCCESS && p->intervalAvgNs > 0)
+        {
+            // the frame before can be two behind the one the presenter
+            // shows (one queued, the other still on its way to it) as the
+            // pace turns on: two of its frame intervals, and half of one
+            // again
+            const uint64_t cap = (uint64_t)(p->intervalAvgNs * 2.5);
+            const uint64_t ns = std::min(timeoutNs, cap);
+            const uint32_t before = frame - 1;
+            auto done = [&] {
+                return p->ending || p->paused || p->lost || p->failed != VK_SUCCESS || !p->pacing ||
+                    (p->haveTaken && (int32_t)(p->lastTaken - before) >= 0);
+            };
+            p->pacedFrames++;
+            if (!p->cv.wait_for(l, std::chrono::nanoseconds((int64_t)ns), done))
+            {
+                // the frame before never came (the application stopped
+                // handing frames over without a pause) or came late (the
+                // presenter fell behind): no pace until ten frames queue
+                // again, rather than this wait on every frame
+                p->paceTimeouts++;
+                p->pacing = false;
+                p->paceStreak = 0;
+                r = VK_TIMEOUT;
+            }
+            else if (p->lost)
+                r = VK_ERROR_DEVICE_LOST;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> l(gp);
+        gSleepers--;
+    }
+    gpCv.notify_all();
+    return r;
+}
+
+SL_NGX_EXPORT VkResult slngxPresenterGetPace(SlngxPresenter* p, SlngxPresenterPaceStats* out)
+{
+    if (!p || !out || out->version != SLNGX_PACE_VERSION)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (!live(p))
+        return VK_ERROR_DEVICE_LOST;
+    std::lock_guard<std::mutex> l(p->m);
+    out->pacing = p->pacing ? 1 : 0;
+    out->queuedMs = (float)p->queuedAvgMs;
+    out->idleMs = (float)p->idleAvgMs;
+    out->readyWaitMs = (float)p->readyWaitAvgMs;
+    out->pacedFrames = p->pacedFrames;
+    out->paceTimeouts = p->paceTimeouts;
+    return VK_SUCCESS;
 }
 
 SL_NGX_EXPORT void slngxPresenterDestroy(SlngxPresenter* p)
