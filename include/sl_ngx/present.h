@@ -163,6 +163,49 @@ void slngxPresenterDestroy(SlngxPresenter* presenter);
 // another version. VK_ERROR_DEVICE_LOST: the presenter was ended.
 VkResult slngxPresenterGetStats(SlngxPresenter* presenter, SlngxPresenterStats* stats);
 
+// The pace. The presenter shows two frames per rendered one at the display's
+// refresh (FIFO), so it takes rendered frames at half that rate at most. An
+// application that renders faster has each frame wait for the presenter:
+// first in slngxPresent, until the frame before is taken, then in the
+// queue, until the presenter has shown the frame before. The frame's input
+// was read before both waits, one presenter interval and more before the
+// frame is shown. Call slngxPresenterPace just before the application reads
+// the input of frame `frame` (the number its SlngxPresentFrame will carry,
+// as given to slReflexSleep), from any thread: while the presenter sets the
+// pace, it returns once the presenter has taken frame `frame` - 1 (handed
+// over or not yet), so that the input is read as late as the presenter
+// allows and the frame's hand-over does not wait. The presenter sets the
+// pace while frames wait in its queue and their `ready` comes before it
+// takes them; not while it waits for frames or for their `ready` (the
+// application or its GPU sets the pace then, and a wait before the input
+// would only slow it); it starts once ten frames in a row would have
+// started it, after a start, a pause, its stop and a pace that timed out.
+// Otherwise, paused, or stopped, it returns at once. The wait is never
+// longer than `timeoutNs`, nor than two and a half of the presenter's
+// frame intervals. VK_TIMEOUT: the frame before was not taken by then (it
+// was not handed over, or the presenter fell behind); no pace then until
+// it starts again. VK_ERROR_DEVICE_LOST: the device is lost or the
+// presenter was ended (the handle stays valid until slngxPresenterDestroy,
+// which waits for a pace under way).
+VkResult slngxPresenterPace(SlngxPresenter* presenter, uint32_t frame, uint64_t timeoutNs);
+
+#define SLNGX_PACE_VERSION 1
+
+typedef struct SlngxPresenterPaceStats
+{
+    uint32_t version;           // SLNGX_PACE_VERSION
+    uint32_t pacing;            // 1: the presenter sets the pace, slngxPresenterPace waits
+    float queuedMs;             // a rendered frame's time in the queue before the presenter took it, averaged
+    float idleMs;               // the presenter's wait for a rendered frame, averaged
+    float readyWaitMs;          // the presenter's wait for a frame's `ready` once taken, averaged
+    uint64_t pacedFrames;       // the calls that waited
+    uint64_t paceTimeouts;      // those that returned VK_TIMEOUT
+} SlngxPresenterPaceStats;
+
+// VK_ERROR_INITIALIZATION_FAILED: a null argument or another version.
+// VK_ERROR_DEVICE_LOST: the presenter was ended.
+VkResult slngxPresenterGetPace(SlngxPresenter* presenter, SlngxPresenterPaceStats* stats);
+
 typedef VkResult (*PFN_slngxPresenterCreate)(const SlngxPresenterDesc*, SlngxPresenter**);
 typedef VkResult (*PFN_slngxPresent)(SlngxPresenter*, const SlngxPresentFrame*, uint64_t);
 typedef void (*PFN_slngxPresenterResize)(SlngxPresenter*, uint32_t, uint32_t);
@@ -170,6 +213,8 @@ typedef VkResult (*PFN_slngxPresenterPause)(SlngxPresenter*);
 typedef void (*PFN_slngxPresenterResume)(SlngxPresenter*);
 typedef void (*PFN_slngxPresenterDestroy)(SlngxPresenter*);
 typedef VkResult (*PFN_slngxPresenterGetStats)(SlngxPresenter*, SlngxPresenterStats*);
+typedef VkResult (*PFN_slngxPresenterPace)(SlngxPresenter*, uint32_t, uint64_t);
+typedef VkResult (*PFN_slngxPresenterGetPace)(SlngxPresenter*, SlngxPresenterPaceStats*);
 
 #ifdef __cplusplus
 }

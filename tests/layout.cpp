@@ -105,6 +105,9 @@ int main()
     FC(SlngxPresenterStats, swapchainsMade); FC(SlngxPresenterStats, width); FC(SlngxPresenterStats, height);
     FC(SlngxPresenterStats, copyGpuMs); FC(SlngxPresenterStats, intervalMs); FC(SlngxPresenterStats, presentHalfMs);
     FC(SlngxPresenterStats, lastError); FC(SlngxPresenterStats, deviceLost);
+    SC(SlngxPresenterPaceStats); FC(SlngxPresenterPaceStats, version); FC(SlngxPresenterPaceStats, pacing);
+    FC(SlngxPresenterPaceStats, queuedMs); FC(SlngxPresenterPaceStats, idleMs); FC(SlngxPresenterPaceStats, readyWaitMs);
+    FC(SlngxPresenterPaceStats, pacedFrames); FC(SlngxPresenterPaceStats, paceTimeouts);
     std::printf("kSDKVersion %#llx\n", (unsigned long long)sl::kSDKVersion);
     ID(Preferences); ID(VulkanInfo); ID(FeatureRequirements); ID(Resource); ID(ResourceTag); ID(Constants);
     ID(DLSSOptions); ID(DLSSOptimalSettings); ID(DLSSState); ID(DLSSDOptions); ID(DLSSDOptimalSettings);

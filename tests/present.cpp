@@ -10,7 +10,9 @@
 // images held in TRANSFER_SRC_OPTIMAL, real frames first, a frame number
 // that repeats); a Reflex frame limit; the error codes of create and of
 // frames that break the contract; generated and real frames; real
-// frames alone; pause around a vkDeviceWaitIdle, and what a paused
+// frames alone; the pace (frames faster than the presenter, paced, a pace
+// whose frame never comes, an application slower than it, and the pace's
+// start after a pause); pause around a vkDeviceWaitIdle, and what a paused
 // presenter answers; pause straight after a frame; a resize; a frame whose
 // `ready` never comes; an unbounded hand-over wait; a hand-over with no
 // wait while one waits; destroy with a frame queued; the shown counts
@@ -41,6 +43,7 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #define VK(x)                                                                                                   \
@@ -229,6 +232,10 @@ struct Run
     uint64_t timeouts = 0;
     VkImageLayout held = kHeld; // the layout the images are handed over in
     int64_t fixedFrame = -1;    // >= 0: the frame number given instead of the token's
+    bool pace = false;          // slngxPresenterPace before the frame's "input"
+    double handedMs = 0;        // the time spent in slngxPresent, summed
+    double pacedMs = 0;         // the time spent in slngxPresenterPace, summed
+    uint32_t workMs = 0;        // the frame's "work" before its images are cleared
 
     VkResult frame(SlngxPresenter* p, bool generated, VkSemaphore readyOverride = VK_NULL_HANDLE,
         uint64_t timeoutNs = 2000000000ull)
@@ -243,7 +250,15 @@ struct Run
         VK(vkResetFences(g.dev, 1, &s.fence));
         sl::FrameToken* token;
         SL(slGetNewFrameToken(token, nullptr));
+        if (pace)
+        {
+            const auto t = std::chrono::steady_clock::now();
+            slngxPresenterPace(p, (uint32_t)*token, 100000000ull);
+            pacedMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+        }
         SL(api.sleep(*token));
+        if (workMs)
+            std::this_thread::sleep_for(std::chrono::milliseconds(workMs));
         SL(api.marker(sl::PCLMarker::eSimulationStart, *token));
         SL(api.marker(sl::PCLMarker::eSimulationEnd, *token));
         SL(api.marker(sl::PCLMarker::eRenderSubmitStart, *token));
@@ -281,7 +296,9 @@ struct Run
         f.readyValue = readyOverride ? 1 : n;
         f.released = released;
         f.releasedValue = n;
+        const auto t = std::chrono::steady_clock::now();
         VkResult r = slngxPresent(p, &f, timeoutNs);
+        handedMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
         SL(api.marker(sl::PCLMarker::ePresentEnd, *token));
         if (r != VK_SUCCESS)
         {
@@ -297,6 +314,13 @@ struct Run
         return r;
     }
 };
+
+SlngxPresenterPaceStats pace(SlngxPresenter* p)
+{
+    SlngxPresenterPaceStats s{SLNGX_PACE_VERSION};
+    VK(slngxPresenterGetPace(p, &s));
+    return s;
+}
 
 SlngxPresenterStats stats(SlngxPresenter* p)
 {
@@ -750,6 +774,92 @@ int main(int argc, char** argv)
     slngxPresenterResume(p);
     print("real alone", s2);
     check(s2.generatedPresented == s1.generatedPresented, "a frame without a generated image presents once");
+    // 2b. the pace: frames faster than the presenter wait in slngxPresent
+    // and its queue; paced, they start once the frame before is taken and
+    // are taken without waiting, at the same rate; a slow application is
+    // not paced
+    {
+        auto timed = [&](int count, bool paced, uint32_t workMs) {
+            run.pace = paced;
+            run.workMs = workMs;
+            run.handedMs = run.pacedMs = 0;
+            for (int i = 0; i < count; i++)
+                run.frame(p, true);
+            run.pace = false;
+            run.workMs = 0;
+            return std::make_pair(run.handedMs / count, run.pacedMs / count);
+        };
+        timed(40, false, 0); // the averages settle
+        auto [freeHand, freePace] = timed(60, false, 0);
+        auto free = pace(p);
+        const float freeInterval = stats(p).intervalMs;
+        std::printf("unpaced: hand-over %.2f ms, queued %.2f ms, idle %.2f ms, ready wait %.2f ms, pacing %u, "
+                    "interval %.2f ms\n",
+            freeHand, free.queuedMs, free.idleMs, free.readyWaitMs, free.pacing, freeInterval);
+        check(free.pacing == 1 && free.queuedMs > 2, "frames faster than the presenter: it sets the pace");
+        check(freeHand > 2, "unpaced: the hand-over waits for the presenter");
+        const uint64_t timeoutsBefore = free.paceTimeouts;
+        auto [pacedHand, pacedPace] = timed(60, true, 0);
+        auto paced = pace(p);
+        const float pacedInterval = stats(p).intervalMs;
+        std::printf("paced: hand-over %.2f ms, pace %.2f ms, queued %.2f ms, idle %.2f ms, ready wait %.2f ms, "
+                    "pacing %u, interval %.2f ms, timeouts %llu\n",
+            pacedHand, pacedPace, paced.queuedMs, paced.idleMs, paced.readyWaitMs, paced.pacing, pacedInterval,
+            (unsigned long long)(paced.paceTimeouts - timeoutsBefore));
+        check(paced.pacing == 1, "paced: the presenter still sets the pace");
+        check(pacedHand < 1, "paced: the hand-over does not wait");
+        check(pacedPace > 2, "paced: the wait is before the frame");
+        check(paced.paceTimeouts == timeoutsBefore, "paced: no pace timed out");
+        check(pacedInterval > freeInterval * 0.9f && pacedInterval < freeInterval * 1.1f,
+            "paced: the presenter's frame rate stays");
+        // paced, then no frame handed over (and no pause): one pace waits
+        // its bound, the next ones not at all
+        {
+            sl::FrameToken* token;
+            SL(slGetNewFrameToken(token, nullptr));
+            const uint32_t never = (uint32_t)*token + 1; // waits for *token, never handed over
+            auto waited = [&] {
+                const auto t = std::chrono::steady_clock::now();
+                const VkResult r = slngxPresenterPace(p, never, 100000000ull);
+                return std::make_pair(r, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count());
+            };
+            auto [r1, first] = waited();
+            auto [r2, second] = waited();
+            auto [r3, third] = waited();
+            auto stalled = pace(p);
+            std::printf("stalled: pace %.2f, %.2f, %.2f ms, pacing %u\n", first, second, third, stalled.pacing);
+            check(r1 == VK_TIMEOUT && first > pacedInterval, "stalled: the first pace waits its bound");
+            check(r2 == VK_SUCCESS && r3 == VK_SUCCESS && second < 1 && third < 1 && stalled.pacing == 0,
+                "stalled: then no pace until frames queue again");
+        }
+        // an application slower than the presenter (a frame's work longer
+        // than two of its intervals)
+        const uint32_t slow = (uint32_t)(freeInterval * 2) + 5;
+        timed(20, true, slow);
+        auto [slowHand, slowPace] = timed(10, true, slow);
+        auto behind = pace(p);
+        std::printf("slow: pace %.2f ms, idle %.2f ms, pacing %u\n", slowPace, behind.idleMs, behind.pacing);
+        check(behind.pacing == 0 && slowPace < 1, "a slower application: no pace");
+        // after a pause, frames faster than the presenter: no pace before
+        // ten of them would have turned it on (the averages, the frame
+        // interval's too, settle first)
+        VK(slngxPresenterPause(p));
+        slngxPresenterResume(p);
+        int queuedAt = -1, pacedAt = -1;
+        for (int i = 0; i < 40 && pacedAt < 0; i++)
+        {
+            timed(1, false, 0);
+            const auto s = pace(p);
+            if (queuedAt < 0 && s.queuedMs > 2 && s.idleMs < 0.5 && s.readyWaitMs < 0.5)
+                queuedAt = i;
+            if (s.pacing)
+                pacedAt = i;
+        }
+        std::printf("resumed: frames queue from frame %d, the pace from frame %d\n", queuedAt, pacedAt);
+        check(queuedAt >= 0 && pacedAt - queuedAt >= 9, "resumed: no pace before ten frames would have turned it on");
+        (void)freePace;
+        (void)slowHand;
+    }
     // 3. pause, a device-wide wait, resume
     VK(slngxPresenterPause(p));
     check(value(g, run.released) == run.n, "pause: every frame handed over is released");
