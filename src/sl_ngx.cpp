@@ -809,7 +809,9 @@ Result dlssdSetOptions(const sl::ViewportHandle& viewport, const sl::DLSSDOption
 // kBufferTypeScalingInputColor (Streamline has no tag for the backbuffer, which
 // it takes from the swapchain). Without it, the frame without interface is
 // the backbuffer. Motion vectors are taken as Streamline defines them:
-// scaled by mvecScale into [-1,1], current to previous.
+// scaled by mvecScale into [-1,1], current to previous. NGX wants them in
+// pixels of the motion vector image, so the scale handed on is multiplied by
+// that image's size, as evaluate does for the upscaler.
 Result evaluateFg(VkCommandBuffer cmd, Viewport& vp, const sl::Constants& c, const std::map<sl::BufferType, Tag>& tags,
     const std::map<sl::BufferType, Tag>& local)
 {
@@ -881,8 +883,12 @@ Result evaluateFg(VkCommandBuffer cmd, Viewport& vp, const sl::Constants& c, con
     std::memcpy(o.prevClipToClip, &c.prevClipToClip, sizeof o.prevClipToClip);
     // the backbuffer is the upscaler's output: no jitter left in it
     o.jitterOffset[0] = o.jitterOffset[1] = 0.0f;
-    o.mvecScale[0] = c.mvecScale.x;
-    o.mvecScale[1] = c.mvecScale.y;
+    // NGX frame generation reads motion in pixels of the motion vector image
+    // (DLSS-FG Programming Guide, "Required Input Engine Data"); Streamline's
+    // constants scale it to [-1,1]. Handed on unscaled, every vector is under
+    // a pixel and the model works from the two frames alone.
+    o.mvecScale[0] = c.mvecScale.x * (float)mExt.width;
+    o.mvecScale[1] = c.mvecScale.y * (float)mExt.height;
     o.cameraPinholeOffset[0] = c.cameraPinholeOffset.x;
     o.cameraPinholeOffset[1] = c.cameraPinholeOffset.y;
     std::memcpy(o.cameraPos, &c.cameraPos, sizeof o.cameraPos);
@@ -925,7 +931,7 @@ Result evaluateFg(VkCommandBuffer cmd, Viewport& vp, const sl::Constants& c, con
         return Result::eErrorNGXFailed;
     }
     if (vp.fgFrameId == 1)
-        LOG_INFO("sl-ngx: first frame generation: %ux%u from render %ux%u, motion scale %.6f %.6f, depth inverted %d, "
+        LOG_INFO("sl-ngx: first frame generation: %ux%u from render %ux%u, motion scale %.1f %.1f, depth inverted %d, "
                  "interface %s",
             bExt.width, bExt.height, mExt.width, mExt.height, o.mvecScale[0], o.mvecScale[1], (int)o.depthInverted,
             shown && hudless ? "from the hudless difference" : "none");
