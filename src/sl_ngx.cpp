@@ -842,7 +842,20 @@ Result evaluateFg(VkCommandBuffer cmd, Viewport& vp, const sl::Constants& c, con
         p.RenderWidth = mExt.width;
         p.RenderHeight = mExt.height;
         p.DynamicResolutionScaling = false;
-        NVSDK_NGX_Result r = NGX_VK_CREATE_DLSSG(cmd, 1, 1, &vp.fgHandle, g.params, &p);
+        // NGX_VK_CREATE_DLSSG's parameters, but made with CreateFeature1 on
+        // g.device: the helper's CreateFeature names no device, and with NGX
+        // also left on a previous one (abandonNgx) it fails with
+        // NVSDK_NGX_Result_FAIL_InvalidParameter ("If multiple devices are
+        // in use, the device to create the feature on must be specified
+        // using CreateFeature1()", nvsdk_ngx_vk.h), as the upscalers'
+        // _EXT1 helpers do
+        NVSDK_NGX_Parameter_SetUI(g.params, NVSDK_NGX_Parameter_CreationNodeMask, 1);
+        NVSDK_NGX_Parameter_SetUI(g.params, NVSDK_NGX_Parameter_VisibilityNodeMask, 1);
+        NVSDK_NGX_Parameter_SetUI(g.params, NVSDK_NGX_Parameter_Width, p.Width);
+        NVSDK_NGX_Parameter_SetUI(g.params, NVSDK_NGX_Parameter_Height, p.Height);
+        NVSDK_NGX_Parameter_SetUI(g.params, NVSDK_NGX_DLSSG_Parameter_BackbufferFormat, p.NativeBackbufferFormat);
+        NVSDK_NGX_Result r =
+            NVSDK_NGX_VULKAN_CreateFeature1(g.device, cmd, NVSDK_NGX_Feature_FrameGeneration, g.params, &vp.fgHandle);
         if (NVSDK_NGX_FAILED(r) || !vp.fgHandle)
         {
             vp.fgHandle = nullptr;
