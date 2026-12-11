@@ -59,6 +59,7 @@ tests/smoke /folder/with/the/models        # DLSS
 tests/smoke /folder/with/the/models rr     # Ray Reconstruction
 tests/smoke /folder/with/the/models abandon  # DLSS again on a second device
 tests/smoke /folder/with/the/models fg     # Frame Generation
+tests/smoke /folder/with/the/models fg-abandon  # Frame Generation again on a second device
 ```
 
 The presenter test needs SDL3 and opens a window; with the Vulkan

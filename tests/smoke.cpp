@@ -2,10 +2,11 @@
 // only, on a real NVIDIA Vulkan device. Upscales a flat colour and checks
 // the output took it on.
 //
-//   tests/smoke <model folder> [rr|both|abandon|fg]
+//   tests/smoke <model folder> [rr|both|abandon|fg|fg-abandon]
 // "both" runs Ray Reconstruction, then DLSS, on one device. "abandon" runs
 // DLSS on one device, leaves its feature there and runs DLSS again on a
-// second device (as after a device loss: no NGX call on the first). Each feature
+// second device (as after a device loss: no NGX call on the first);
+// "fg-abandon" does the same with Frame Generation. Each DLSS feature
 // runs at Quality, then Performance (a new feature inside the evaluate).
 // Exit 0: every run wrote the input colour. Exit 2: not supported here.
 #include <vulkan/vulkan.h>
@@ -141,7 +142,8 @@ static void logMessage(sl::LogType type, const char* msg)
 
 // Frame generation: the same flat frame twice over, with no motion, so the
 // frame NGX puts between them must be that frame again.
-static int frameGeneration(VkQueue queue, uint32_t family)
+// `free`: the feature freed at the end, else left on this device.
+static int frameGeneration(VkQueue queue, uint32_t family, bool free = true)
 {
     std::printf("--- Frame Generation\n");
     sl::AdapterInfo adapter{};
@@ -298,7 +300,8 @@ static int frameGeneration(VkQueue queue, uint32_t family)
             bad++;
     }
     vkUnmapMemory(dev, readbackMem);
-    SL(slFreeResources(sl::kFeatureDLSS_G, viewport));
+    if (free)
+        SL(slFreeResources(sl::kFeatureDLSS_G, viewport));
     return bad ? 1 : 0;
 }
 
@@ -306,7 +309,7 @@ int main(int argc, char** argv)
 {
     if (argc < 2)
     {
-        std::fprintf(stderr, "usage: %s <model folder> [rr|both|abandon]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <model folder> [rr|both|abandon|fg|fg-abandon]\n", argv[0]);
         return 1;
     }
     std::vector<sl::Feature> features = {sl::kFeatureDLSS};
@@ -314,7 +317,8 @@ int main(int argc, char** argv)
         features = {sl::kFeatureDLSS_RR};
     else if (argc > 2 && std::strcmp(argv[2], "both") == 0)
         features = {sl::kFeatureDLSS_RR, sl::kFeatureDLSS};
-    const bool fg = argc > 2 && std::strcmp(argv[2], "fg") == 0;
+    const bool fgAbandon = argc > 2 && std::strcmp(argv[2], "fg-abandon") == 0;
+    const bool fg = fgAbandon || (argc > 2 && std::strcmp(argv[2], "fg") == 0);
     if (fg)
         features = {sl::kFeatureDLSS_G};
     const bool abandon = argc > 2 && std::strcmp(argv[2], "abandon") == 0;
@@ -430,7 +434,18 @@ int main(int argc, char** argv)
 
     if (fg)
     {
-        const int r = frameGeneration(queue, family);
+        int r = frameGeneration(queue, family, !fgAbandon);
+        if (fgAbandon && r == 0)
+        {
+            // the first device is kept, its feature left on it, and a
+            // second one takes over
+            VK(vkCreateDevice(pd, &dci, nullptr, &dev));
+            vkGetDeviceQueue(dev, family, 0, &queue);
+            vk.device = dev;
+            SL(slSetVulkanInfo(vk));
+            std::printf("--- second device\n");
+            r = frameGeneration(queue, family);
+        }
         SL(slShutdown());
         std::printf(r == 0 ? "PASS\n" : r == 2 ? "not supported\n" : "FAIL: the generated frame is not the input\n");
         return r;
