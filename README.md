@@ -62,6 +62,7 @@ tests/smoke /folder/with/the/models fg     # Frame Generation
 tests/smoke /folder/with/the/models fg-abandon  # Frame Generation again on a second device
 tests/smoke /folder/with/the/models exposure  # DLSS with its exposure tagged, allocated before the tags
 tests/smoke /folder/with/the/models auto-exposure  # the same with no exposure tagged
+tests/smoke /folder/with/the/models late-exposure  # allocations after the tags, the exposure tagged from Performance on
 ```
 
 The presenter test needs SDL3 and opens a window; with the Vulkan
@@ -149,7 +150,9 @@ Differences from Streamline:
   evaluate (as NVIDIA's DLSS guide asks), or the first evaluate makes the
   feature again with automatic exposure. Once a feature is made, an allocation keeps
   what it took from the last evaluate's tags (those handed with the
-  evaluate included).
+  evaluate included), unless it makes the feature again for another
+  change (a mode or size): it then takes this frame's tags, once its colour
+  in is tagged.
 - `slFreeResources` releases the feature at once: the GPU must be done with
   the viewport's last evaluate. A feature replaced inside `slEvaluateFeature`
   (a mode or size change) is released four frame tokens later.

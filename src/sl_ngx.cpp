@@ -1335,10 +1335,18 @@ SL_NGX_EXPORT Result slAllocateResources(sl::CommandBuffer* cmdBuffer, sl::Featu
     {
         // a feature already made: the flags that come of the tags stay as the
         // last evaluate's tags made them, local tags included, which this
-        // cannot see; or an allocation at each frame would make it again
+        // cannot see; or an allocation at each frame would make it again.
+        // Kept only when nothing else changed: a feature made again anyway
+        // (a mode or size changed) takes this frame's tags, once its colour
+        // in is tagged, or the first evaluate would make it a second time
         const int fromTags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes |
             (vp.dlss.useAutoExposure == sl::Boolean::eTrue ? 0 : NVSDK_NGX_DLSS_Feature_Flags_AutoExposure);
-        s.flags = (s.flags & ~fromTags) | (vp.shape.flags & fromTags);
+        Shape kept = s;
+        kept.flags = (s.flags & ~fromTags) | (vp.shape.flags & fromTags);
+        if (kept == vp.shape)
+            return Result::eOk;
+        if (!tagged)
+            s = kept;
     }
     if (vp.handle && vp.shape == s)
         return Result::eOk;

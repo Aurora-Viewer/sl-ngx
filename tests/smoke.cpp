@@ -2,7 +2,7 @@
 // only, on a real NVIDIA Vulkan device. Upscales a flat colour and checks
 // the output took it on.
 //
-//   tests/smoke <model folder> [rr|both|abandon|fg|fg-abandon|exposure|auto-exposure]
+//   tests/smoke <model folder> [rr|both|abandon|fg|fg-abandon|exposure|auto-exposure|late-exposure]
 // "both" runs Ray Reconstruction, then DLSS, on one device. "abandon" runs
 // DLSS on one device, leaves its feature there and runs DLSS again on a
 // second device (as after a device loss: no NGX call on the first);
@@ -14,6 +14,9 @@
 // "auto-exposure" allocates before the tags at every frame too, with no
 // exposure tagged: three, the first evaluate making the allocation's
 // feature again with automatic exposure, and no more.
+// "late-exposure" allocates after the tags at every frame, with no exposure
+// tagged until Performance, which tags one: the allocation that makes the
+// Performance feature takes that tag, two features and no more.
 // Exit 0: every run wrote the input colour. Exit 2: not supported here.
 #include <vulkan/vulkan.h>
 
@@ -319,7 +322,7 @@ int main(int argc, char** argv)
 {
     if (argc < 2)
     {
-        std::fprintf(stderr, "usage: %s <model folder> [rr|both|abandon|fg|fg-abandon|exposure|auto-exposure]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <model folder> [rr|both|abandon|fg|fg-abandon|exposure|auto-exposure|late-exposure]\n", argv[0]);
         return 1;
     }
     std::vector<sl::Feature> features = {sl::kFeatureDLSS};
@@ -334,6 +337,7 @@ int main(int argc, char** argv)
     const bool exposure = argc > 2 && std::strcmp(argv[2], "exposure") == 0;
     const bool autoExposure = argc > 2 && std::strcmp(argv[2], "auto-exposure") == 0;
     const bool allocateFirst = exposure || autoExposure;
+    const bool lateExposure = argc > 2 && std::strcmp(argv[2], "late-exposure") == 0;
     const bool abandon = argc > 2 && std::strcmp(argv[2], "abandon") == 0;
     if (abandon)
         features = {sl::kFeatureDLSS, sl::kFeatureDLSS};
@@ -702,6 +706,8 @@ int main(int argc, char** argv)
             for (auto& t : tags)
                 if (t.type != sl::kBufferTypeScalingOutputColor && t.type != sl::kBufferTypeExposure)
                     t.extent = inExt;
+            if (lateExposure)
+                tags.push_back(sl::ResourceTag(&rExposure, sl::kBufferTypeExposure, L, &oneExt));
         }
         sl::FrameToken* token = nullptr;
         SL(slGetNewFrameToken(token, nullptr));
@@ -721,7 +727,7 @@ int main(int argc, char** argv)
         if (allocateFirst)
             SL(slAllocateResources((sl::CommandBuffer*)cmd, feature, viewport));
         SL(slSetTagForFrame(*token, viewport, tags.data(), (uint32_t)tags.size(), (sl::CommandBuffer*)cmd));
-        if (frame == 0 && !allocateFirst)
+        if ((frame == 0 || lateExposure) && !allocateFirst)
             SL(slAllocateResources((sl::CommandBuffer*)cmd, feature, viewport));
         const sl::BaseStructure* inputs[] = {&viewport};
         SL(slEvaluateFeature(feature, *token, inputs, 1, (sl::CommandBuffer*)cmd));
