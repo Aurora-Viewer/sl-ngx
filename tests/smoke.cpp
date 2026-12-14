@@ -139,9 +139,13 @@ static float half(uint16_t h)
     return s ? -v : v;
 }
 
+static int fgMade; // "frame generation made" lines: one per feature made
+
 static void logMessage(sl::LogType type, const char* msg)
 {
     std::fprintf(stderr, "[sl %d] %s\n", (int)type, msg);
+    if (std::strstr(msg, "sl-ngx: frame generation made"))
+        fgMade++;
 }
 
 // Frame generation: the same flat frame twice over, with no motion, so the
@@ -290,6 +294,13 @@ static int frameGeneration(VkQueue queue, uint32_t family, bool free = true, boo
                 (int)sl::Result::eErrorComputeFailed);
             if (r != sl::Result::eErrorComputeFailed)
                 bad++;
+            if (r == sl::Result::eOk)
+            {
+                // NGX took the region past the image: never run it
+                VK(vkEndCommandBuffer(cmd));
+                VK(vkResetCommandBuffer(cmd, 0));
+                return 1;
+            }
         }
         else
         {
@@ -319,6 +330,13 @@ static int frameGeneration(VkQueue queue, uint32_t family, bool free = true, boo
             bad++;
     }
     vkUnmapMemory(dev, readbackMem);
+    if (failFirst)
+    {
+        // the refused evaluate's feature is the one the next evaluates use
+        std::printf("features made: %d\n", fgMade);
+        if (fgMade != 1)
+            bad++;
+    }
     if (free)
         SL(slFreeResources(sl::kFeatureDLSS_G, viewport));
     return bad ? 1 : 0;

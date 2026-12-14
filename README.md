@@ -103,11 +103,15 @@ Differences from Streamline:
   instead of interpolating it). Present the output, then the rendered
   frame. One generated frame per rendered frame, colour buffers in LDR.
   The feature is made at the first evaluate and again when the sizes or
-  format change; `slAllocateResources` does nothing for it. An evaluate
-  that fails returns `eErrorNGXFailed` when NGX did not make the feature
-  (none is kept; the next evaluate tries again) and `eErrorComputeFailed`
-  when the feature was made, or already there, and only the frame failed
-  (the feature is kept for the next evaluate).
+  format change; `slAllocateResources` does nothing for it. A failed
+  evaluate returns `eErrorNGXFailed` only when NGX did not make the
+  feature: none is kept, and the next evaluate makes it. Every other error
+  leaves the feature as it was: `eErrorComputeFailed` when NGX made the
+  feature, or had it, and refused the frame (the next evaluate uses that
+  feature, as its first frame if none was taken yet), and the missing-input
+  errors before NGX is called. Submit the command buffer after an error
+  too: making the feature records into it. DLSS and Ray Reconstruction
+  still return `eErrorNGXFailed` for a refused evaluate, their feature kept.
 - Instead of Streamline's swapchain hooks and pacer, sl-ngx has a presenter
   of its own (`include/sl_ngx/present.h`, found with `dlsym`): the
   application gives it a surface it does not present to itself and, once
