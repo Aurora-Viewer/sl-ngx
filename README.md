@@ -63,6 +63,9 @@ tests/smoke /folder/with/the/models fg-abandon  # Frame Generation again on a se
 tests/smoke /folder/with/the/models exposure  # DLSS with its exposure tagged, allocated before the tags
 tests/smoke /folder/with/the/models auto-exposure  # the same with no exposure tagged
 tests/smoke /folder/with/the/models late-exposure  # allocations after the tags, the exposure tagged from Performance on
+tests/smoke /folder/with/the/models fg-evaluate-fails  # Frame Generation's first evaluate refused
+tests/smoke /folder/with/the/models fg-fails-run       # refused 601 times: two failure lines
+tests/smoke /folder/with/the/models optimal-refused    # a refused size and an answered one by turns
 ```
 
 The presenter test needs SDL3 and opens a window; with the Vulkan
@@ -105,7 +108,30 @@ Differences from Streamline:
   instead of interpolating it). Present the output, then the rendered
   frame. One generated frame per rendered frame, colour buffers in LDR.
   The feature is made at the first evaluate and again when the sizes or
-  format change; `slAllocateResources` does nothing for it.
+  format change; `slAllocateResources` does nothing for it. A failed
+  evaluate returns `eErrorNGXFailed` only when NGX did not make the
+  feature: none is kept, and the next evaluate makes it. Every other error
+  leaves the feature as it was: `eErrorComputeFailed` when NGX made the
+  feature, or had it, and refused the frame (the next evaluate uses that
+  feature with a reset, as its first frame if none was taken yet), and the missing-input
+  errors before NGX is called. Submit the command buffer after an error
+  too: making the feature records into it. DLSS and Ray Reconstruction
+  still return `eErrorNGXFailed` for a refused evaluate, their feature kept.
+  A new device (`slSetVulkanInfo`) leaves every feature behind with the
+  old one: the next evaluate makes it, whatever the last one returned.
+- **Failures in a row.** A failure that repeats each frame (a feature NGX
+  will not make, an evaluate it refuses, a missing tag, the optimal
+  settings refused) is logged at the first and then once in 600 of the
+  same line in a row, with the count of that line; lines are told apart by
+  their kind and code, not their sizes. A different line is logged at once,
+  and the first success after them once, with the count of every failure.
+  Each viewport counts DLSS, Ray Reconstruction and Frame Generation apart;
+  freeing a feature clears its count, and a feature an allocation makes
+  ends the repeat of a creation failure. The optimal settings query is
+  counted for DLSS and Ray Reconstruction apart, across viewports; a size
+  answered before counts as a success, and a new device starts every count
+  again. The errors `slSetTagForFrame`
+  returns are logged each time.
 - Instead of Streamline's swapchain hooks and pacer, sl-ngx has a presenter
   of its own (`include/sl_ngx/present.h`, found with `dlsym`): the
   application gives it a surface it does not present to itself and, once
