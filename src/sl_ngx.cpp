@@ -106,6 +106,9 @@ struct Viewport
     NVSDK_NGX_Handle* fgHandle = nullptr;
     uint32_t fgWidth = 0, fgHeight = 0, fgFormat = 0, fgRenderWidth = 0, fgRenderHeight = 0;
     unsigned long long fgFrameId = 0;
+    // NGX refused the last frame: the next one starts its history again,
+    // since the frame NGX holds is then two rendered frames old
+    bool fgRefused = false;
 };
 
 struct Retired
@@ -869,6 +872,7 @@ Result evaluateFg(VkCommandBuffer cmd, Viewport& vp, const sl::Constants& c, con
         vp.fgRenderWidth = mExt.width;
         vp.fgRenderHeight = mExt.height;
         vp.fgFrameId = 0;
+        vp.fgRefused = false;
         LOG_INFO("sl-ngx: frame generation made, %ux%u (format %u), render %ux%u", bExt.width, bExt.height,
             back->resource.nativeFormat, mExt.width, mExt.height);
     }
@@ -915,7 +919,7 @@ Result evaluateFg(VkCommandBuffer cmd, Viewport& vp, const sl::Constants& c, con
     o.colorBuffersHDR = false;
     o.depthInverted = c.depthInverted == sl::Boolean::eTrue;
     o.cameraMotionIncluded = c.cameraMotionIncluded == sl::Boolean::eTrue;
-    o.reset = c.reset == sl::Boolean::eTrue || vp.fgFrameId == 0;
+    o.reset = c.reset == sl::Boolean::eTrue || vp.fgFrameId == 0 || vp.fgRefused;
     o.orthoProjection = c.orthographicProjection == sl::Boolean::eTrue;
     o.motionVectorsInvalidValue = c.motionVectorsInvalidValue;
     o.motionVectorsDilated = c.motionVectorsDilated == sl::Boolean::eTrue;
@@ -927,7 +931,9 @@ Result evaluateFg(VkCommandBuffer cmd, Viewport& vp, const sl::Constants& c, con
     o.backbufferSubrectSize = {bExt.width, bExt.height};
     o.outputInterpSubrectBase = {oExt.left, oExt.top};
     o.outputInterpSubrectSize = {oExt.width, oExt.height};
-    NVSDK_NGX_Parameter_SetULL(g.params, NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, ++vp.fgFrameId);
+    // counted only once NGX takes the frame: after a refused first evaluate
+    // the next one is still the feature's first, with its reset
+    NVSDK_NGX_Parameter_SetULL(g.params, NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, vp.fgFrameId + 1);
     NVSDK_NGX_Result r = NGX_VK_EVALUATE_DLSSG(cmd, vp.fgHandle, g.params, &e, &o);
     // the shared parameters must not keep pointers to these locals
     for (const char* name : {NVSDK_NGX_DLSSG_Parameter_Backbuffer, NVSDK_NGX_DLSSG_Parameter_MVecs,
@@ -940,10 +946,15 @@ Result evaluateFg(VkCommandBuffer cmd, Viewport& vp, const sl::Constants& c, con
         NVSDK_NGX_Parameter_SetVoidPointer(g.params, name, nullptr);
     if (NVSDK_NGX_FAILED(r))
     {
+        // the feature is made and kept: eErrorComputeFailed says so, where a
+        // failed creation above answers eErrorNGXFailed and keeps none, so
+        // the caller knows whether the next evaluate makes it again
         LOG_ERROR("sl-ngx: NGX frame generation failed: %#x", (unsigned)r);
-        return Result::eErrorNGXFailed;
+        vp.fgRefused = true;
+        return Result::eErrorComputeFailed;
     }
-    if (vp.fgFrameId == 1)
+    vp.fgRefused = false;
+    if (++vp.fgFrameId == 1)
         LOG_INFO("sl-ngx: first frame generation: %ux%u from render %ux%u, motion scale %.1f %.1f, depth inverted %d, "
                  "interface %s",
             bExt.width, bExt.height, mExt.width, mExt.height, o.mvecScale[0], o.mvecScale[1], (int)o.depthInverted,
@@ -1340,6 +1351,7 @@ SL_NGX_EXPORT Result slFreeResources(sl::Feature feature, const sl::ViewportHand
         releaseNow(it->second.fgHandle);
         it->second.fgHandle = nullptr;
         it->second.fgFrameId = 0;
+        it->second.fgRefused = false;
         if (!it->second.handle && !it->second.hasDlss && !it->second.hasDlssd)
             g.viewports.erase(it);
         return Result::eOk;

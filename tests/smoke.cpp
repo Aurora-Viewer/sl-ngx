@@ -2,11 +2,15 @@
 // only, on a real NVIDIA Vulkan device. Upscales a flat colour and checks
 // the output took it on.
 //
-//   tests/smoke <model folder> [rr|both|abandon|fg|fg-abandon]
+//   tests/smoke <model folder> [rr|both|abandon|fg|fg-abandon|fg-evaluate-fails]
 // "both" runs Ray Reconstruction, then DLSS, on one device. "abandon" runs
 // DLSS on one device, leaves its feature there and runs DLSS again on a
 // second device (as after a device loss: no NGX call on the first);
-// "fg-abandon" does the same with Frame Generation. Each DLSS feature
+// "fg-abandon" does the same with Frame Generation. "fg-evaluate-fails"
+// hands Frame Generation's first evaluate an output region larger than its
+// image: NGX makes the feature, then refuses the evaluate, and the call must
+// say so with eErrorComputeFailed, not eErrorNGXFailed (a feature not
+// made); the next evaluates use that feature. Each DLSS feature
 // runs at Quality, then Performance (a new feature inside the evaluate).
 // Exit 0: every run wrote the input colour. Exit 2: not supported here.
 #include <vulkan/vulkan.h>
@@ -135,15 +139,22 @@ static float half(uint16_t h)
     return s ? -v : v;
 }
 
+static int fgMade;  // "frame generation made" lines: one per feature made
+static int fgFirst; // "first frame generation" lines: one per feature's first frame taken
+
 static void logMessage(sl::LogType type, const char* msg)
 {
     std::fprintf(stderr, "[sl %d] %s\n", (int)type, msg);
+    if (std::strstr(msg, "sl-ngx: frame generation made"))
+        fgMade++;
+    if (std::strstr(msg, "sl-ngx: first frame generation"))
+        fgFirst++;
 }
 
 // Frame generation: the same flat frame twice over, with no motion, so the
 // frame NGX puts between them must be that frame again.
 // `free`: the feature freed at the end, else left on this device.
-static int frameGeneration(VkQueue queue, uint32_t family, bool free = true)
+static int frameGeneration(VkQueue queue, uint32_t family, bool free = true, bool failFirst = false)
 {
     std::printf("--- Frame Generation\n");
     sl::AdapterInfo adapter{};
@@ -237,6 +248,10 @@ static int frameGeneration(VkQueue queue, uint32_t family, bool free = true)
     };
     // the output goes with the evaluate, not with the frame's tags
     sl::ResourceTag outTag(&rOut, sl::kBufferTypeScalingOutputColor, L, &ext);
+    // past the output image: NGX refuses the evaluate, the feature is made
+    sl::Extent tooBig{0, 0, 2 * w, 2 * h};
+    sl::ResourceTag badOutTag(&rOut, sl::kBufferTypeScalingOutputColor, L, &tooBig);
+    int bad = 0;
 
     sl::Constants c{};
     sl::float4x4 identity;
@@ -274,8 +289,27 @@ static int frameGeneration(VkQueue queue, uint32_t family, bool free = true)
         SL(slSetTagForFrame(*token, viewport, tags, 3, (sl::CommandBuffer*)cmd));
         if (frame == 0)
             SL(slAllocateResources((sl::CommandBuffer*)cmd, sl::kFeatureDLSS_G, viewport));
-        const sl::BaseStructure* inputs[] = {&viewport, &outTag};
-        SL(slEvaluateFeature(sl::kFeatureDLSS_G, *token, inputs, 2, (sl::CommandBuffer*)cmd));
+        if (failFirst && frame == 0)
+        {
+            const sl::BaseStructure* inputs[] = {&viewport, &badOutTag};
+            sl::Result r = slEvaluateFeature(sl::kFeatureDLSS_G, *token, inputs, 2, (sl::CommandBuffer*)cmd);
+            std::printf("evaluate past the output: %d (eErrorComputeFailed is %d)\n", (int)r,
+                (int)sl::Result::eErrorComputeFailed);
+            if (r != sl::Result::eErrorComputeFailed)
+                bad++;
+            if (r == sl::Result::eOk)
+            {
+                // NGX took the region past the image: never run it
+                VK(vkEndCommandBuffer(cmd));
+                VK(vkResetCommandBuffer(cmd, 0));
+                return 1;
+            }
+        }
+        else
+        {
+            const sl::BaseStructure* inputs[] = {&viewport, &outTag};
+            SL(slEvaluateFeature(sl::kFeatureDLSS_G, *token, inputs, 2, (sl::CommandBuffer*)cmd));
+        }
         submit();
     }
 
@@ -287,7 +321,6 @@ static int frameGeneration(VkQueue queue, uint32_t family, bool free = true)
     vkCmdCopyImageToBuffer(cmd, output.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &copy);
     submit();
 
-    int bad = 0;
     uint8_t* px = nullptr;
     VK(vkMapMemory(dev, readbackMem, 0, VK_WHOLE_SIZE, 0, (void**)&px));
     const uint32_t samples[][2] = {{w / 2, h / 2}, {10, 10}, {w - 10, h - 10}, {w / 3, 2 * h / 3}};
@@ -300,6 +333,14 @@ static int frameGeneration(VkQueue queue, uint32_t family, bool free = true)
             bad++;
     }
     vkUnmapMemory(dev, readbackMem);
+    if (failFirst)
+    {
+        // the refused evaluate's feature is the one the next evaluates use
+        // and its first frame is the first one NGX took, not the refused one
+        std::printf("features made: %d, first frames: %d\n", fgMade, fgFirst);
+        if (fgMade != 1 || fgFirst != 1)
+            bad++;
+    }
     if (free)
         SL(slFreeResources(sl::kFeatureDLSS_G, viewport));
     return bad ? 1 : 0;
@@ -309,7 +350,7 @@ int main(int argc, char** argv)
 {
     if (argc < 2)
     {
-        std::fprintf(stderr, "usage: %s <model folder> [rr|both|abandon|fg|fg-abandon]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <model folder> [rr|both|abandon|fg|fg-abandon|fg-evaluate-fails]\n", argv[0]);
         return 1;
     }
     std::vector<sl::Feature> features = {sl::kFeatureDLSS};
@@ -318,7 +359,8 @@ int main(int argc, char** argv)
     else if (argc > 2 && std::strcmp(argv[2], "both") == 0)
         features = {sl::kFeatureDLSS_RR, sl::kFeatureDLSS};
     const bool fgAbandon = argc > 2 && std::strcmp(argv[2], "fg-abandon") == 0;
-    const bool fg = fgAbandon || (argc > 2 && std::strcmp(argv[2], "fg") == 0);
+    const bool fgFails = argc > 2 && std::strcmp(argv[2], "fg-evaluate-fails") == 0;
+    const bool fg = fgAbandon || fgFails || (argc > 2 && std::strcmp(argv[2], "fg") == 0);
     if (fg)
         features = {sl::kFeatureDLSS_G};
     const bool abandon = argc > 2 && std::strcmp(argv[2], "abandon") == 0;
@@ -434,7 +476,7 @@ int main(int argc, char** argv)
 
     if (fg)
     {
-        int r = frameGeneration(queue, family, !fgAbandon);
+        int r = frameGeneration(queue, family, !fgAbandon, fgFails);
         if (fgAbandon && r == 0)
         {
             // the first device is kept, its feature left on it, and a
@@ -447,7 +489,10 @@ int main(int argc, char** argv)
             r = frameGeneration(queue, family);
         }
         SL(slShutdown());
-        std::printf(r == 0 ? "PASS\n" : r == 2 ? "not supported\n" : "FAIL: the generated frame is not the input\n");
+        const char* fail = fgFails ? "FAIL: the refused evaluate did not say eErrorComputeFailed, or the generated "
+                                     "frame is not the input\n"
+                                   : "FAIL: the generated frame is not the input\n";
+        std::fputs(r == 0 ? "PASS\n" : r == 2 ? "not supported\n" : fail, stdout);
         return r;
     }
 
