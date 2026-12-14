@@ -1317,12 +1317,13 @@ SL_NGX_EXPORT Result slAllocateResources(sl::CommandBuffer* cmdBuffer, sl::Featu
     if (!f)
         return Result::eErrorMissingConstants;
     // made as the first evaluate will want it, or that evaluate makes it
-    // again: from the tags of the frame whose constants these are, if it has
-    // any yet; without them, an application that turned useAutoExposure off
-    // is taken to tag its own exposure at each evaluate, as NVIDIA's DLSS
-    // guide asks of it
-    const bool tagged = !f->tags.empty();
-    const Tag* colorIn = tagged ? findTag(f->tags, sl::kBufferTypeScalingInputColor) : nullptr;
+    // again: from the tags of the frame whose constants these are, once its
+    // colour in is tagged (other tags may come first: frame generation's);
+    // until then, an application that turned useAutoExposure off is taken
+    // to tag its own exposure at each evaluate, as NVIDIA's DLSS guide asks
+    // of it, and the motion vectors to be at the render size
+    const Tag* colorIn = findTag(f->tags, sl::kBufferTypeScalingInputColor);
+    const bool tagged = colorIn != nullptr;
     const Tag* mvec = tagged ? findTag(f->tags, sl::kBufferTypeMotionVectors) : nullptr;
     const bool exposure =
         tagged ? findTag(f->tags, sl::kBufferTypeExposure) != nullptr : vp.dlss.useAutoExposure != sl::Boolean::eTrue;

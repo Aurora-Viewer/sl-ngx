@@ -143,10 +143,11 @@ Differences from Streamline:
 - Tags need the Vulkan image, its view, size and format.
 - `slAllocateResources` makes DLSS or Ray Reconstruction as the first
   evaluate will want it, from the tags of the frame whose constants it
-  takes. With no tags set yet, the exposure follows `useAutoExposure`
-  alone: with it off, the exposure must be tagged at each evaluate (as
-  NVIDIA's DLSS guide asks), or the first evaluate makes the feature again
-  with automatic exposure. Once a feature is made, an allocation keeps
+  takes, once its colour in is tagged. Until then, the motion vectors are
+  taken to be at the render size, and the exposure follows
+  `useAutoExposure` alone: with it off, the exposure must be tagged at each
+  evaluate (as NVIDIA's DLSS guide asks), or the first evaluate makes the
+  feature again with automatic exposure. Once a feature is made, an allocation keeps
   what it took from the last evaluate's tags (those handed with the
   evaluate included).
 - `slFreeResources` releases the feature at once: the GPU must be done with
