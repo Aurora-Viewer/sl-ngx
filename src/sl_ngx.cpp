@@ -467,12 +467,13 @@ const Tag* findTag(const std::map<sl::BufferType, Tag>& tags, sl::BufferType typ
     return it == tags.end() ? nullptr : &it->second;
 }
 
-// The newest constants set for a viewport, for a feature made outside a frame.
-const sl::Constants* latestConstants(Viewport& vp)
+// The newest frame with constants set for a viewport, for a feature made
+// outside a frame.
+const Frame* latestFrame(Viewport& vp)
 {
     for (auto it = vp.frames.rbegin(); it != vp.frames.rend(); ++it)
         if (it->second.hasConstants)
-            return &it->second.constants;
+            return &it->second;
     return nullptr;
 }
 
@@ -1312,13 +1313,32 @@ SL_NGX_EXPORT Result slAllocateResources(sl::CommandBuffer* cmdBuffer, sl::Featu
     if (feature == sl::kFeatureDLSS_G)
         return Result::eOk;
     auto& vp = g.viewports[(uint32_t)viewport];
-    const sl::Constants* c = latestConstants(vp);
-    if (!c)
+    const Frame* f = latestFrame(vp);
+    if (!f)
         return Result::eErrorMissingConstants;
+    // made as the first evaluate will want it, or that evaluate makes it
+    // again: from the tags of the frame whose constants these are, if it has
+    // any yet; without them, an application that turned useAutoExposure off
+    // is taken to tag its own exposure at each evaluate, as NVIDIA's DLSS
+    // guide asks of it
+    const bool tagged = !f->tags.empty();
+    const Tag* colorIn = tagged ? findTag(f->tags, sl::kBufferTypeScalingInputColor) : nullptr;
+    const Tag* mvec = tagged ? findTag(f->tags, sl::kBufferTypeMotionVectors) : nullptr;
+    const bool exposure =
+        tagged ? findTag(f->tags, sl::kBufferTypeExposure) != nullptr : vp.dlss.useAutoExposure != sl::Boolean::eTrue;
     Shape s;
-    Result r = shapeFor(feature, vp, *c, nullptr, nullptr, false, s);
+    Result r = shapeFor(feature, vp, f->constants, colorIn, mvec, exposure, s);
     if (r != Result::eOk)
         return r;
+    if (vp.handle && vp.shape.feature == feature)
+    {
+        // a feature already made: the flags that come of the tags stay as the
+        // last evaluate's tags made them, local tags included, which this
+        // cannot see; or an allocation at each frame would make it again
+        const int fromTags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes |
+            (vp.dlss.useAutoExposure == sl::Boolean::eTrue ? 0 : NVSDK_NGX_DLSS_Feature_Flags_AutoExposure);
+        s.flags = (s.flags & ~fromTags) | (vp.shape.flags & fromTags);
+    }
     if (vp.handle && vp.shape == s)
         return Result::eOk;
     return create(reinterpret_cast<VkCommandBuffer>(cmdBuffer), vp, s);

@@ -60,6 +60,8 @@ tests/smoke /folder/with/the/models rr     # Ray Reconstruction
 tests/smoke /folder/with/the/models abandon  # DLSS again on a second device
 tests/smoke /folder/with/the/models fg     # Frame Generation
 tests/smoke /folder/with/the/models fg-abandon  # Frame Generation again on a second device
+tests/smoke /folder/with/the/models exposure  # DLSS with its exposure tagged, allocated before the tags
+tests/smoke /folder/with/the/models auto-exposure  # the same with no exposure tagged
 ```
 
 The presenter test needs SDL3 and opens a window; with the Vulkan
@@ -139,6 +141,14 @@ Differences from Streamline:
   `eValidUntilPresent` and stay valid until the evaluate it is used in.
   `eOnlyValidNow` is refused.
 - Tags need the Vulkan image, its view, size and format.
+- `slAllocateResources` makes DLSS or Ray Reconstruction as the first
+  evaluate will want it, from the tags of the frame whose constants it
+  takes. With no tags set yet, the exposure follows `useAutoExposure`
+  alone: with it off, the exposure must be tagged at each evaluate (as
+  NVIDIA's DLSS guide asks), or the first evaluate makes the feature again
+  with automatic exposure. Once a feature is made, an allocation keeps
+  what it took from the last evaluate's tags (those handed with the
+  evaluate included).
 - `slFreeResources` releases the feature at once: the GPU must be done with
   the viewport's last evaluate. A feature replaced inside `slEvaluateFeature`
   (a mode or size change) is released four frame tokens later.
