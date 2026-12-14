@@ -109,10 +109,12 @@ Differences from Streamline:
   feature: none is kept, and the next evaluate makes it. Every other error
   leaves the feature as it was: `eErrorComputeFailed` when NGX made the
   feature, or had it, and refused the frame (the next evaluate uses that
-  feature, as its first frame if none was taken yet), and the missing-input
+  feature with a reset, as its first frame if none was taken yet), and the missing-input
   errors before NGX is called. Submit the command buffer after an error
   too: making the feature records into it. DLSS and Ray Reconstruction
   still return `eErrorNGXFailed` for a refused evaluate, their feature kept.
+  A new device (`slSetVulkanInfo`) leaves every feature behind with the
+  old one: the next evaluate makes it, whatever the last one returned.
 - **Failures in a row.** A failure that repeats each frame (a feature NGX
   will not make, an evaluate it refuses, a missing tag) is logged at the
   first and then once in 600 of the same line in a row, with the count; a

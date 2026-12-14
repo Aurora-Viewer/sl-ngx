@@ -147,6 +147,7 @@ static int fgFailLines; // "NGX frame generation failed" lines logged
 static int fgAgain;     // "frame generation works again" lines
 static int fgMissing;   // "frame generation needs" lines
 static int fg601;       // refusal lines that say "(601 in a row)"
+static int fgFirst;     // "first frame generation" lines: one per feature's first frame taken
 
 static void logMessage(sl::LogType type, const char* msg)
 {
@@ -161,6 +162,8 @@ static void logMessage(sl::LogType type, const char* msg)
         fgMissing++;
     if (std::strstr(msg, "sl-ngx: NGX frame generation failed") && std::strstr(msg, "(601 in a row)"))
         fg601++;
+    if (std::strstr(msg, "sl-ngx: first frame generation"))
+        fgFirst++;
 }
 
 // Frame generation: the same flat frame twice over, with no motion, so the
@@ -368,7 +371,7 @@ static int frameGeneration(VkQueue queue, uint32_t family, bool free = true, int
         std::printf("features made: %d, failure lines: %d of %d refusals (want %d), missing-input lines: %d "
                     "(want %d), works again: %d\n",
             fgMade, fgFailLines, refusals, wantLines, fgMissing, wantMissing, fgAgain);
-        if (fgMade != 1 || fgFailLines != wantLines || fgMissing != wantMissing || fgAgain != 1)
+        if (fgMade != 1 || fgFirst != 1 || fgFailLines != wantLines || fgMissing != wantMissing || fgAgain != 1)
             bad++;
         // the second line is the 601st refusal's, with its count
         if (refusals == 601 && fg601 != 1)
