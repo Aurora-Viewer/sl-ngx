@@ -139,13 +139,16 @@ static float half(uint16_t h)
     return s ? -v : v;
 }
 
-static int fgMade; // "frame generation made" lines: one per feature made
+static int fgMade;  // "frame generation made" lines: one per feature made
+static int fgFirst; // "first frame generation" lines: one per feature's first frame taken
 
 static void logMessage(sl::LogType type, const char* msg)
 {
     std::fprintf(stderr, "[sl %d] %s\n", (int)type, msg);
     if (std::strstr(msg, "sl-ngx: frame generation made"))
         fgMade++;
+    if (std::strstr(msg, "sl-ngx: first frame generation"))
+        fgFirst++;
 }
 
 // Frame generation: the same flat frame twice over, with no motion, so the
@@ -333,8 +336,9 @@ static int frameGeneration(VkQueue queue, uint32_t family, bool free = true, boo
     if (failFirst)
     {
         // the refused evaluate's feature is the one the next evaluates use
-        std::printf("features made: %d\n", fgMade);
-        if (fgMade != 1)
+        // and its first frame is the first one NGX took, not the refused one
+        std::printf("features made: %d, first frames: %d\n", fgMade, fgFirst);
+        if (fgMade != 1 || fgFirst != 1)
             bad++;
     }
     if (free)
