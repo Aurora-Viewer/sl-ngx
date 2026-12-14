@@ -2,7 +2,7 @@
 // only, on a real NVIDIA Vulkan device. Upscales a flat colour and checks
 // the output took it on.
 //
-//   tests/smoke <model folder> [rr|both|abandon|fg|fg-abandon|fg-evaluate-fails|fg-fails-run|optimal-refused]
+//   tests/smoke <model folder> [rr|both|abandon|fg|fg-abandon|fg-evaluate-fails|fg-fails-run|optimal-refused|exposure|auto-exposure|late-exposure]
 // "both" runs Ray Reconstruction, then DLSS, on one device. "abandon" runs
 // DLSS on one device, leaves its feature there and runs DLSS again on a
 // second device (as after a device loss: no NGX call on the first);
@@ -16,8 +16,17 @@
 // success after them once. "optimal-refused" asks DLSS's optimal settings
 // for a size NGX refuses, then a size it answers, by turns, the second
 // answer from the cache: each refusal after a success is logged, and each
-// success after a refusal once. Each DLSS feature
-// runs at Quality, then Performance (a new feature inside the evaluate).
+// success after a refusal once. "exposure" runs DLSS as Aurora Viewer does:
+// automatic exposure off, its own exposure tagged, and slAllocateResources
+// called before the frame's tags (here at every frame). Each DLSS feature
+// runs at Quality, then Performance (a new feature inside the evaluate):
+// two features made per run, no more. "auto-exposure" allocates before the
+// tags at every frame too, with no exposure tagged: three, the first
+// evaluate making the allocation's feature again with automatic exposure,
+// and no more. "late-exposure" allocates after the tags at every frame,
+// with no exposure tagged until Performance, which tags one: the allocation
+// that makes the Performance feature takes that tag, two features and no
+// more.
 // Exit 0: every run wrote the input colour. Exit 2: not supported here.
 #include <vulkan/vulkan.h>
 
@@ -145,6 +154,7 @@ static float half(uint16_t h)
     return s ? -v : v;
 }
 
+static int upscalerMade; // "DLSS feature made" or "Ray Reconstruction feature made" lines
 static int fgMade;      // "frame generation made" lines: one per feature made
 static int fgFailLines; // "NGX frame generation failed" lines logged
 static int fgAgain;     // "frame generation works again" lines
@@ -158,6 +168,8 @@ static int optimalAgain;     // "the optimal settings query works again" lines
 static void logMessage(sl::LogType type, const char* msg)
 {
     std::fprintf(stderr, "[sl %d] %s\n", (int)type, msg);
+    if (std::strstr(msg, " feature made, "))
+        upscalerMade++;
     if (std::strstr(msg, "sl-ngx: frame generation made"))
         fgMade++;
     if (std::strstr(msg, "sl-ngx: NGX frame generation failed"))
@@ -408,7 +420,7 @@ int main(int argc, char** argv)
 {
     if (argc < 2)
     {
-        std::fprintf(stderr, "usage: %s <model folder> [rr|both|abandon|fg|fg-abandon|fg-evaluate-fails|fg-fails-run]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <model folder> [rr|both|abandon|fg|fg-abandon|fg-evaluate-fails|fg-fails-run|optimal-refused|exposure|auto-exposure|late-exposure]\n", argv[0]);
         return 1;
     }
     std::vector<sl::Feature> features = {sl::kFeatureDLSS};
@@ -423,6 +435,10 @@ int main(int argc, char** argv)
     const bool fg = fgAbandon || fgFails || fgFailsRun || (argc > 2 && std::strcmp(argv[2], "fg") == 0);
     if (fg)
         features = {sl::kFeatureDLSS_G};
+    const bool exposure = argc > 2 && std::strcmp(argv[2], "exposure") == 0;
+    const bool autoExposure = argc > 2 && std::strcmp(argv[2], "auto-exposure") == 0;
+    const bool allocateFirst = exposure || autoExposure;
+    const bool lateExposure = argc > 2 && std::strcmp(argv[2], "late-exposure") == 0;
     const bool abandon = argc > 2 && std::strcmp(argv[2], "abandon") == 0;
     if (abandon)
         features = {sl::kFeatureDLSS, sl::kFeatureDLSS};
@@ -605,6 +621,7 @@ int main(int argc, char** argv)
     }
     const bool rr = feature == sl::kFeatureDLSS_RR;
     std::printf("--- %s\n", rr ? "Ray Reconstruction" : "DLSS");
+    upscalerMade = 0;
     sl::AdapterInfo adapter{};
     adapter.vkPhysicalDevice = pd;
     sl::Result supported = slIsFeatureSupported(feature, adapter);
@@ -654,6 +671,7 @@ int main(int argc, char** argv)
     Image albedo = makeImage(renderW, renderH, VK_FORMAT_R8G8B8A8_UNORM, in, VK_IMAGE_ASPECT_COLOR_BIT);
     Image specular = makeImage(renderW, renderH, VK_FORMAT_R8G8B8A8_UNORM, in, VK_IMAGE_ASPECT_COLOR_BIT);
     Image normals = makeImage(renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT, in, VK_IMAGE_ASPECT_COLOR_BIT);
+    Image exposureImage = makeImage(1, 1, VK_FORMAT_R32_SFLOAT, in, VK_IMAGE_ASPECT_COLOR_BIT);
     Image output = makeImage(outW, outH, VK_FORMAT_R16G16B16A16_SFLOAT,
         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
             VK_IMAGE_USAGE_TRANSFER_DST_BIT,
@@ -713,12 +731,13 @@ int main(int argc, char** argv)
     clear(albedo, {{1, 1, 1, 1}});
     clear(specular, {{0.04f, 0.04f, 0.04f, 1}});
     clear(normals, {{0, 0, 1, 0.5f}});
+    clear(exposureImage, {{1, 0, 0, 0}});
     clear(output, {{0, 0, 0, 0}});
     barrier(cmd, depth, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkClearDepthStencilValue far{1.0f, 0};
     VkImageSubresourceRange drange{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
     vkCmdClearDepthStencilImage(cmd, depth.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &far, 1, &drange);
-    for (Image* im : {&color, &motion, &albedo, &specular, &normals})
+    for (Image* im : {&color, &motion, &albedo, &specular, &normals, &exposureImage})
         barrier(cmd, *im, C, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     barrier(cmd, depth, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -728,7 +747,8 @@ int main(int argc, char** argv)
     const auto RO = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     sl::Resource rColor = resourceOf(color, RO), rDepth = resourceOf(depth, RO), rMotion = resourceOf(motion, RO),
                  rOut = resourceOf(output, VK_IMAGE_LAYOUT_GENERAL), rAlbedo = resourceOf(albedo, RO),
-                 rSpec = resourceOf(specular, RO), rNormals = resourceOf(normals, RO);
+                 rSpec = resourceOf(specular, RO), rNormals = resourceOf(normals, RO),
+                 rExposure = resourceOf(exposureImage, RO);
     const auto L = sl::ResourceLifecycle::eValidUntilEvaluate;
     sl::Extent inExt{0, 0, renderW, renderH}, outExt{0, 0, outW, outH};
     std::vector<sl::ResourceTag> tags = {
@@ -737,6 +757,9 @@ int main(int argc, char** argv)
         sl::ResourceTag(&rMotion, sl::kBufferTypeMotionVectors, L, &inExt),
         sl::ResourceTag(&rOut, sl::kBufferTypeScalingOutputColor, L, &outExt),
     };
+    sl::Extent oneExt{0, 0, 1, 1};
+    if (exposure)
+        tags.push_back(sl::ResourceTag(&rExposure, sl::kBufferTypeExposure, L, &oneExt));
     if (rr)
     {
         tags.push_back(sl::ResourceTag(&rAlbedo, sl::kBufferTypeAlbedo, L, &inExt));
@@ -818,8 +841,10 @@ int main(int argc, char** argv)
             std::printf("performance: render %ux%u\n", w, h);
             inExt = {0, 0, w, h};
             for (auto& t : tags)
-                if (t.type != sl::kBufferTypeScalingOutputColor)
+                if (t.type != sl::kBufferTypeScalingOutputColor && t.type != sl::kBufferTypeExposure)
                     t.extent = inExt;
+            if (lateExposure)
+                tags.push_back(sl::ResourceTag(&rExposure, sl::kBufferTypeExposure, L, &oneExt));
         }
         sl::FrameToken* token = nullptr;
         SL(slGetNewFrameToken(token, nullptr));
@@ -835,8 +860,11 @@ int main(int argc, char** argv)
             vkCmdClearColorImage(cmd, output.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
             barrier(cmd, output, C, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
         }
+        // Aurora Viewer allocates before the frame's tags, others after
+        if (allocateFirst)
+            SL(slAllocateResources((sl::CommandBuffer*)cmd, feature, viewport));
         SL(slSetTagForFrame(*token, viewport, tags.data(), (uint32_t)tags.size(), (sl::CommandBuffer*)cmd));
-        if (frame == 0)
+        if ((frame == 0 || lateExposure) && !allocateFirst)
             SL(slAllocateResources((sl::CommandBuffer*)cmd, feature, viewport));
         const sl::BaseStructure* inputs[] = {&viewport};
         SL(slEvaluateFeature(feature, *token, inputs, 1, (sl::CommandBuffer*)cmd));
@@ -865,6 +893,12 @@ int main(int argc, char** argv)
         vram = st.estimatedVRAMUsageInBytes;
     }
     std::printf("estimated VRAM: %llu bytes\n", (unsigned long long)vram);
+    // Quality, then Performance: a feature made again for the same shape
+    // (the allocation's, remade at the first evaluate) would be a third
+    const int wantMade = autoExposure ? 3 : 2;
+    std::printf("features made: %d (want %d)\n", upscalerMade, wantMade);
+    if (upscalerMade != wantMade)
+        bad++;
 
     uint16_t* px = nullptr;
     VK(vkMapMemory(dev, readbackMem, 0, VK_WHOLE_SIZE, 0, (void**)&px));
@@ -886,6 +920,6 @@ int main(int argc, char** argv)
         SL(slFreeResources(feature, viewport));
     }
     SL(slShutdown());
-    std::printf(bad ? "FAIL: output did not take the input colour\n" : "PASS\n");
+    std::printf(bad ? "FAIL: output did not take the input colour, or a feature was made again\n" : "PASS\n");
     return bad ? 1 : 0;
 }
