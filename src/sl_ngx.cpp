@@ -175,7 +175,9 @@ struct State
         float sharpness;
     };
     std::map<std::tuple<sl::Feature, uint32_t, uint32_t, uint32_t>, Optimal> optimal;
-    Failures optimalFailures; // a refused query is asked again at each evaluate
+    // a refused query is asked again at each evaluate: DLSS's and Ray
+    // Reconstruction's counted apart
+    Failures dlssOptimalFailures, rrOptimalFailures;
 
     // slGetFeatureRequirements' answers live here until slShutdown
     std::map<sl::Feature, std::vector<std::string>> instanceExtNames, deviceExtNames;
@@ -238,6 +240,11 @@ void succeeded(Failures& f, const char* what)
 Failures& upscalerFailures(Viewport& vp, bool rr)
 {
     return rr ? vp.rrFailures : vp.dlssFailures;
+}
+
+Failures& optimalFailures(sl::Feature feature)
+{
+    return feature == sl::kFeatureDLSS_RR ? g.rrOptimalFailures : g.dlssOptimalFailures;
 }
 #define LOG_INFO(...) logf(sl::LogType::eInfo, __VA_ARGS__)
 #define LOG_WARN(...) logf(sl::LogType::eWarn, __VA_ARGS__)
@@ -345,6 +352,7 @@ void stopNgx()
     g.params = nullptr;
     NVSDK_NGX_VULKAN_Shutdown1(g.device);
     g.optimal.clear();
+    g.dlssOptimalFailures = g.rrOptimalFailures = Failures{};
     g.started = false;
 }
 
@@ -364,6 +372,7 @@ void abandonNgx()
     g.retired.clear();
     g.params = nullptr;
     g.optimal.clear();
+    g.dlssOptimalFailures = g.rrOptimalFailures = Failures{};
     g.started = false;
     LOG_WARN("sl-ngx: NGX left started on the previous device (%zu features kept there)", kept);
 }
@@ -443,6 +452,9 @@ Result optimal(sl::Feature feature, sl::DLSSMode mode, uint32_t outW, uint32_t o
         const auto& o = cached->second;
         *w = o.w, *h = o.h, *minW = o.minW, *minH = o.minH, *maxW = o.maxW, *maxH = o.maxH;
         *sharpness = o.sharpness;
+        // a size answered before ends a run of refusals too (a window
+        // resized back from a size NGX refuses)
+        succeeded(optimalFailures(feature), "the optimal settings query");
         return Result::eOk;
     }
     auto quality = (NVSDK_NGX_PerfQuality_Value)((uint32_t)mode - 1);
@@ -478,17 +490,17 @@ Result optimal(sl::Feature feature, sl::DLSSMode mode, uint32_t outW, uint32_t o
     }
     if (NVSDK_NGX_FAILED(r))
     {
-        logFailure(g.optimalFailures, (uint32_t)r, "sl-ngx: no optimal settings for mode %u at %ux%u: %#x",
+        logFailure(optimalFailures(feature), (uint32_t)r, "sl-ngx: no optimal settings for mode %u at %ux%u: %#x",
             (unsigned)mode, outW, outH, (unsigned)r);
         return Result::eErrorNGXFailed;
     }
     if (*w == 0 || *h == 0)
     {
-        logFailure(g.optimalFailures, 0, "sl-ngx: NGX has no render size for mode %u at %ux%u", (unsigned)mode, outW,
+        logFailure(optimalFailures(feature), 0, "sl-ngx: NGX has no render size for mode %u at %ux%u", (unsigned)mode, outW,
             outH);
         return Result::eErrorInvalidParameter;
     }
-    succeeded(g.optimalFailures, "the optimal settings query");
+    succeeded(optimalFailures(feature), "the optimal settings query");
     g.optimal[key] = {*w, *h, *minW, *minH, *maxW, *maxH, *sharpness};
     return Result::eOk;
 }
@@ -1401,12 +1413,17 @@ SL_NGX_EXPORT Result slAllocateResources(sl::CommandBuffer* cmdBuffer, sl::Featu
     Result r = shapeFor(feature, vp, *c, nullptr, nullptr, false, s);
     if (r != Result::eOk)
         return r;
+    bool made = false;
     if (!vp.handle || !(vp.shape == s))
+    {
         r = create(reinterpret_cast<VkCommandBuffer>(cmdBuffer), vp, s);
-    // the feature is there: a creation that failed before is logged again
-    // at once if it fails again (the evaluate's own failures go on counting)
+        made = r == Result::eOk;
+    }
+    // a feature made: a creation that failed before is logged again at once
+    // if it fails again (the evaluate's own failures go on counting). Not a
+    // feature kept: the evaluate may want another shape, which NGX refuses
     Failures& f = upscalerFailures(vp, feature == sl::kFeatureDLSS_RR);
-    if (r == Result::eOk && f.lastFmt == kNotMade)
+    if (made && f.lastFmt == kNotMade)
     {
         f.lastFmt = nullptr;
         f.same = 0;

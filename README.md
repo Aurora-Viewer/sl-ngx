@@ -62,6 +62,7 @@ tests/smoke /folder/with/the/models fg     # Frame Generation
 tests/smoke /folder/with/the/models fg-abandon  # Frame Generation again on a second device
 tests/smoke /folder/with/the/models fg-evaluate-fails  # Frame Generation's first evaluate refused
 tests/smoke /folder/with/the/models fg-fails-run       # refused 601 times: two failure lines
+tests/smoke /folder/with/the/models optimal-refused    # a refused size and an answered one by turns
 ```
 
 The presenter test needs SDL3 and opens a window; with the Vulkan
@@ -123,7 +124,10 @@ Differences from Streamline:
   and the first success after them once, with the count of every failure.
   Each viewport counts DLSS, Ray Reconstruction and Frame Generation apart;
   freeing a feature clears its count, and a feature an allocation makes
-  ends the repeat of a creation failure. The errors `slSetTagForFrame`
+  ends the repeat of a creation failure. The optimal settings query is
+  counted for DLSS and Ray Reconstruction apart, across viewports; a size
+  answered before counts as a success, and a new device starts every count
+  again. The errors `slSetTagForFrame`
   returns are logged each time.
 - Instead of Streamline's swapchain hooks and pacer, sl-ngx has a presenter
   of its own (`include/sl_ngx/present.h`, found with `dlsym`): the

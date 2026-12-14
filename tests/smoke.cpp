@@ -2,7 +2,7 @@
 // only, on a real NVIDIA Vulkan device. Upscales a flat colour and checks
 // the output took it on.
 //
-//   tests/smoke <model folder> [rr|both|abandon|fg|fg-abandon|fg-evaluate-fails|fg-fails-run]
+//   tests/smoke <model folder> [rr|both|abandon|fg|fg-abandon|fg-evaluate-fails|fg-fails-run|optimal-refused]
 // "both" runs Ray Reconstruction, then DLSS, on one device. "abandon" runs
 // DLSS on one device, leaves its feature there and runs DLSS again on a
 // second device (as after a device loss: no NGX call on the first);
@@ -13,7 +13,10 @@
 // made); the next evaluates use that feature. "fg-fails-run" has the first
 // frame refused 601 times after one evaluate with no output: the missing
 // output logged once, the refusal twice (the first and the 601st), and the
-// success after them once. Each DLSS feature
+// success after them once. "optimal-refused" asks DLSS's optimal settings
+// for a size NGX refuses, then a size it answers, by turns, the second
+// answer from the cache: each refusal after a success is logged, and each
+// success after a refusal once. Each DLSS feature
 // runs at Quality, then Performance (a new feature inside the evaluate).
 // Exit 0: every run wrote the input colour. Exit 2: not supported here.
 #include <vulkan/vulkan.h>
@@ -149,6 +152,8 @@ static int fgMissing;   // "frame generation needs" lines
 static int fg601;       // refusal lines that say "(601 in a row)"
 static int fgFirst;     // "first frame generation" lines: one per feature's first frame taken
 static char fgAgainLine[256]; // the last "works again" line
+static int optimalFailLines; // "no optimal settings" or "no render size" lines
+static int optimalAgain;     // "the optimal settings query works again" lines
 
 static void logMessage(sl::LogType type, const char* msg)
 {
@@ -157,6 +162,10 @@ static void logMessage(sl::LogType type, const char* msg)
         fgMade++;
     if (std::strstr(msg, "sl-ngx: NGX frame generation failed"))
         fgFailLines++;
+    if (std::strstr(msg, "sl-ngx: no optimal settings") || std::strstr(msg, "sl-ngx: NGX has no render size"))
+        optimalFailLines++;
+    if (std::strstr(msg, "sl-ngx: the optimal settings query works again"))
+        optimalAgain++;
     if (std::strstr(msg, "sl-ngx: frame generation works again"))
     {
         fgAgain++;
@@ -410,6 +419,7 @@ int main(int argc, char** argv)
     const bool fgAbandon = argc > 2 && std::strcmp(argv[2], "fg-abandon") == 0;
     const bool fgFails = argc > 2 && std::strcmp(argv[2], "fg-evaluate-fails") == 0;
     const bool fgFailsRun = argc > 2 && std::strcmp(argv[2], "fg-fails-run") == 0;
+    const bool optimalRefused = argc > 2 && std::strcmp(argv[2], "optimal-refused") == 0;
     const bool fg = fgAbandon || fgFails || fgFailsRun || (argc > 2 && std::strcmp(argv[2], "fg") == 0);
     if (fg)
         features = {sl::kFeatureDLSS_G};
@@ -523,6 +533,37 @@ int main(int argc, char** argv)
     vk.device = dev;
     vk.graphicsQueueFamily = family;
     SL(slSetVulkanInfo(vk));
+
+    if (optimalRefused)
+    {
+        // refused, answered, refused, answered from the cache, refused
+        const uint32_t sizes[][2] = {{100000, 100000}, {1920, 1080}, {100000, 100000}, {1920, 1080}, {100000, 100000}};
+        int refused = 0;
+        for (const auto& size : sizes)
+        {
+            sl::DLSSOptions o{};
+            o.mode = sl::DLSSMode::eMaxQuality;
+            o.outputWidth = size[0];
+            o.outputHeight = size[1];
+            sl::DLSSOptimalSettings st{};
+            const sl::Result r = slDLSSGetOptimalSettings(o, st);
+            std::printf("%ux%u: %d, render %ux%u\n", size[0], size[1], (int)r, st.optimalRenderWidth,
+                st.optimalRenderHeight);
+            if (size[0] == 100000 && r != sl::Result::eOk)
+                refused++;
+            if (size[0] != 100000 && r != sl::Result::eOk)
+            {
+                std::puts("not supported");
+                return 2;
+            }
+        }
+        SL(slShutdown());
+        std::printf("refused: %d (want 3), failure lines: %d (want 3), works again: %d (want 2)\n", refused,
+            optimalFailLines, optimalAgain);
+        const bool ok = refused == 3 && optimalFailLines == 3 && optimalAgain == 2;
+        std::puts(ok ? "PASS" : "FAIL: a refusal after a success was not logged, or a success after a refusal not once");
+        return ok ? 0 : 1;
+    }
 
     if (fg)
     {
