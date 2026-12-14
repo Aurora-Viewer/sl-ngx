@@ -2,7 +2,7 @@
 // only, on a real NVIDIA Vulkan device. Upscales a flat colour and checks
 // the output took it on.
 //
-//   tests/smoke <model folder> [rr|both|abandon|fg|fg-abandon|fg-evaluate-fails]
+//   tests/smoke <model folder> [rr|both|abandon|fg|fg-abandon|fg-evaluate-fails|fg-fails-run]
 // "both" runs Ray Reconstruction, then DLSS, on one device. "abandon" runs
 // DLSS on one device, leaves its feature there and runs DLSS again on a
 // second device (as after a device loss: no NGX call on the first);
@@ -10,7 +10,10 @@
 // hands Frame Generation's first evaluate an output region larger than its
 // image: NGX makes the feature, then refuses the evaluate, and the call must
 // say so with eErrorComputeFailed, not eErrorNGXFailed (a feature not
-// made); the next evaluates use that feature. Each DLSS feature
+// made); the next evaluates use that feature. "fg-fails-run" has the first
+// frame refused 601 times after one evaluate with no output: the missing
+// output logged once, the refusal twice (the first and the 601st), and the
+// success after them once. Each DLSS feature
 // runs at Quality, then Performance (a new feature inside the evaluate).
 // Exit 0: every run wrote the input colour. Exit 2: not supported here.
 #include <vulkan/vulkan.h>
@@ -139,19 +142,31 @@ static float half(uint16_t h)
     return s ? -v : v;
 }
 
-static int fgMade; // "frame generation made" lines: one per feature made
+static int fgMade;      // "frame generation made" lines: one per feature made
+static int fgFailLines; // "NGX frame generation failed" lines logged
+static int fgAgain;     // "frame generation works again" lines
+static int fgMissing;   // "frame generation needs" lines
+static int fg601;       // refusal lines that say "(601 in a row)"
 
 static void logMessage(sl::LogType type, const char* msg)
 {
     std::fprintf(stderr, "[sl %d] %s\n", (int)type, msg);
     if (std::strstr(msg, "sl-ngx: frame generation made"))
         fgMade++;
+    if (std::strstr(msg, "sl-ngx: NGX frame generation failed"))
+        fgFailLines++;
+    if (std::strstr(msg, "sl-ngx: frame generation works again"))
+        fgAgain++;
+    if (std::strstr(msg, "sl-ngx: frame generation needs"))
+        fgMissing++;
+    if (std::strstr(msg, "sl-ngx: NGX frame generation failed") && std::strstr(msg, "(601 in a row)"))
+        fg601++;
 }
 
 // Frame generation: the same flat frame twice over, with no motion, so the
 // frame NGX puts between them must be that frame again.
 // `free`: the feature freed at the end, else left on this device.
-static int frameGeneration(VkQueue queue, uint32_t family, bool free = true, bool failFirst = false)
+static int frameGeneration(VkQueue queue, uint32_t family, bool free = true, int refusals = 0)
 {
     std::printf("--- Frame Generation\n");
     sl::AdapterInfo adapter{};
@@ -286,20 +301,33 @@ static int frameGeneration(VkQueue queue, uint32_t family, bool free = true, boo
         SL(slSetTagForFrame(*token, viewport, tags, 3, (sl::CommandBuffer*)cmd));
         if (frame == 0)
             SL(slAllocateResources((sl::CommandBuffer*)cmd, sl::kFeatureDLSS_G, viewport));
-        if (failFirst && frame == 0)
+        if (refusals && frame == 0)
         {
             const sl::BaseStructure* inputs[] = {&viewport, &badOutTag};
-            sl::Result r = slEvaluateFeature(sl::kFeatureDLSS_G, *token, inputs, 2, (sl::CommandBuffer*)cmd);
-            std::printf("evaluate past the output: %d (eErrorComputeFailed is %d)\n", (int)r,
-                (int)sl::Result::eErrorComputeFailed);
-            if (r != sl::Result::eErrorComputeFailed)
-                bad++;
-            if (r == sl::Result::eOk)
+            if (refusals > 1)
             {
-                // NGX took the region past the image: never run it
-                VK(vkEndCommandBuffer(cmd));
-                VK(vkResetCommandBuffer(cmd, 0));
-                return 1;
+                // a failure of another kind first: the refusals after it
+                // must still be logged from the first
+                const sl::BaseStructure* noOutput[] = {&viewport};
+                if (slEvaluateFeature(sl::kFeatureDLSS_G, *token, noOutput, 1, (sl::CommandBuffer*)cmd) !=
+                    sl::Result::eErrorMissingInputParameter)
+                    bad++;
+            }
+            for (int i = 0; i < refusals; i++)
+            {
+                sl::Result r = slEvaluateFeature(sl::kFeatureDLSS_G, *token, inputs, 2, (sl::CommandBuffer*)cmd);
+                if (i == 0)
+                    std::printf("evaluate past the output: %d (eErrorComputeFailed is %d)\n", (int)r,
+                        (int)sl::Result::eErrorComputeFailed);
+                if (r != sl::Result::eErrorComputeFailed)
+                    bad++;
+                if (r == sl::Result::eOk)
+                {
+                    // NGX took the region past the image: never run it
+                    VK(vkEndCommandBuffer(cmd));
+                    VK(vkResetCommandBuffer(cmd, 0));
+                    return 1;
+                }
             }
         }
         else
@@ -330,11 +358,20 @@ static int frameGeneration(VkQueue queue, uint32_t family, bool free = true, boo
             bad++;
     }
     vkUnmapMemory(dev, readbackMem);
-    if (failFirst)
+    if (refusals)
     {
-        // the refused evaluate's feature is the one the next evaluates use
-        std::printf("features made: %d\n", fgMade);
-        if (fgMade != 1)
+        // the refused evaluate's feature is the one the next evaluates use;
+        // the refusals are logged at the first and once in 600 in a row, and
+        // the success after them once
+        const int wantLines = (refusals - 1) / 600 + 1;
+        const int wantMissing = refusals > 1 ? 1 : 0;
+        std::printf("features made: %d, failure lines: %d of %d refusals (want %d), missing-input lines: %d "
+                    "(want %d), works again: %d\n",
+            fgMade, fgFailLines, refusals, wantLines, fgMissing, wantMissing, fgAgain);
+        if (fgMade != 1 || fgFailLines != wantLines || fgMissing != wantMissing || fgAgain != 1)
+            bad++;
+        // the second line is the 601st refusal's, with its count
+        if (refusals == 601 && fg601 != 1)
             bad++;
     }
     if (free)
@@ -346,7 +383,7 @@ int main(int argc, char** argv)
 {
     if (argc < 2)
     {
-        std::fprintf(stderr, "usage: %s <model folder> [rr|both|abandon|fg|fg-abandon|fg-evaluate-fails]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <model folder> [rr|both|abandon|fg|fg-abandon|fg-evaluate-fails|fg-fails-run]\n", argv[0]);
         return 1;
     }
     std::vector<sl::Feature> features = {sl::kFeatureDLSS};
@@ -356,7 +393,8 @@ int main(int argc, char** argv)
         features = {sl::kFeatureDLSS_RR, sl::kFeatureDLSS};
     const bool fgAbandon = argc > 2 && std::strcmp(argv[2], "fg-abandon") == 0;
     const bool fgFails = argc > 2 && std::strcmp(argv[2], "fg-evaluate-fails") == 0;
-    const bool fg = fgAbandon || fgFails || (argc > 2 && std::strcmp(argv[2], "fg") == 0);
+    const bool fgFailsRun = argc > 2 && std::strcmp(argv[2], "fg-fails-run") == 0;
+    const bool fg = fgAbandon || fgFails || fgFailsRun || (argc > 2 && std::strcmp(argv[2], "fg") == 0);
     if (fg)
         features = {sl::kFeatureDLSS_G};
     const bool abandon = argc > 2 && std::strcmp(argv[2], "abandon") == 0;
@@ -472,7 +510,7 @@ int main(int argc, char** argv)
 
     if (fg)
     {
-        int r = frameGeneration(queue, family, !fgAbandon, fgFails);
+        int r = frameGeneration(queue, family, !fgAbandon, fgFails ? 1 : fgFailsRun ? 601 : 0);
         if (fgAbandon && r == 0)
         {
             // the first device is kept, its feature left on it, and a
@@ -485,7 +523,9 @@ int main(int argc, char** argv)
             r = frameGeneration(queue, family);
         }
         SL(slShutdown());
-        const char* fail = fgFails ? "FAIL: the refused evaluate did not say eErrorComputeFailed, or the generated "
+        const char* fail = fgFailsRun ? "FAIL: the refusals were not logged twice, or the success after them "
+                                        "not once, or the generated frame is not the input\n"
+                           : fgFails ? "FAIL: the refused evaluate did not say eErrorComputeFailed, or the generated "
                                      "frame is not the input\n"
                                    : "FAIL: the generated frame is not the input\n";
         std::fputs(r == 0 ? "PASS\n" : r == 2 ? "not supported\n" : fail, stdout);

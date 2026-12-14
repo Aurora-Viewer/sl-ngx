@@ -92,6 +92,19 @@ struct Shape
     bool operator==(const Shape& o) const { return std::memcmp(this, &o, sizeof(Shape)) == 0; }
 };
 
+// a failure that repeats every frame: logged at the first, then once in
+// kFailureLogEvery of the same line in a row, so the log does not grow by a
+// line a frame; a different line is logged at once, and a success ends the
+// run
+constexpr uint32_t kFailureLogEvery = 600;
+
+struct Failures
+{
+    uint32_t inRow = 0; // failures since the last success
+    uint32_t same = 0;  // of them, the last ones with the line `last`
+    std::string last;
+};
+
 struct Viewport
 {
     bool hasDlss = false, hasDlssd = false;
@@ -106,6 +119,8 @@ struct Viewport
     NVSDK_NGX_Handle* fgHandle = nullptr;
     uint32_t fgWidth = 0, fgHeight = 0, fgFormat = 0, fgRenderWidth = 0, fgRenderHeight = 0;
     unsigned long long fgFrameId = 0;
+    // apart, so that one's success does not end the other's run
+    Failures dlssFailures, rrFailures, fgFailures;
 };
 
 struct Retired
@@ -170,6 +185,55 @@ void logf(sl::LogType type, const char* fmt, ...)
     std::vsnprintf(buf, sizeof(buf), fmt, args);
     va_end(args);
     g.log(type, buf);
+}
+// one failure more in f's run, logged if it is the first or the run has
+// reached the next kFailureLogEvery
+void logFailure(Failures& f, const char* fmt, ...)
+{
+    f.inRow++;
+    char buf[1024];
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    if (f.last == buf)
+        f.same++;
+    else
+    {
+        f.last = buf;
+        f.same = 1;
+    }
+    if ((f.same - 1) % kFailureLogEvery != 0 || !g.log || g.logLevel == sl::LogLevel::eOff)
+        return;
+    if (f.same > 1)
+    {
+        const size_t used = std::strlen(buf);
+        std::snprintf(buf + used, sizeof(buf) - used, " (%u in a row)", f.same);
+    }
+    g.log(sl::LogType::eError, buf);
+}
+
+// a success: ends f's run, and says so if a run had been logged
+void succeeded(Failures& f, const char* what)
+{
+    if (f.inRow > 1)
+        logf(sl::LogType::eInfo, "sl-ngx: %s works again after %u failures in a row", what, f.inRow);
+    else if (f.inRow == 1)
+        logf(sl::LogType::eInfo, "sl-ngx: %s works again after a failure", what);
+    f = Failures{};
+}
+
+// the repeat of the last line ends, not the run: a failure after this is
+// logged at once, and the next success still counts every failure
+void ended(Failures& f)
+{
+    f.last.clear();
+    f.same = 0;
+}
+
+Failures& upscalerFailures(Viewport& vp, bool rr)
+{
+    return rr ? vp.rrFailures : vp.dlssFailures;
 }
 #define LOG_INFO(...) logf(sl::LogType::eInfo, __VA_ARGS__)
 #define LOG_WARN(...) logf(sl::LogType::eWarn, __VA_ARGS__)
@@ -601,10 +665,12 @@ Result create(VkCommandBuffer cmd, Viewport& vp, const Shape& s)
     }
     if (NVSDK_NGX_FAILED(r) || !handle)
     {
-        LOG_ERROR("sl-ngx: NGX did not make the %s feature for %ux%u from %ux%u: %#x", rr ? "Ray Reconstruction" : "DLSS",
-            s.outWidth, s.outHeight, s.renderWidth, s.renderHeight, (unsigned)r);
+        logFailure(upscalerFailures(vp, rr), "sl-ngx: NGX did not make the %s feature for %ux%u from %ux%u: %#x",
+            rr ? "Ray Reconstruction" : "DLSS", s.outWidth, s.outHeight, s.renderWidth, s.renderHeight, (unsigned)r);
         return Result::eErrorNGXFailed;
     }
+    // a feature made: the next failure is logged, even one like the last
+    ended(upscalerFailures(vp, rr));
     if (vp.handle)
         g.retired.push_back({vp.handle, g.issued + kReleaseAfterFrames});
     vp.handle = handle;
@@ -823,8 +889,9 @@ Result evaluateFg(VkCommandBuffer cmd, Viewport& vp, const sl::Constants& c, con
     const Tag* mvec = findTag(tags, sl::kBufferTypeMotionVectors);
     if (!back || !out || !depth || !mvec)
     {
-        LOG_ERROR("sl-ngx: frame generation needs the frame without interface, depth and motion vectors tagged, "
-                  "and its output handed with the evaluate");
+        logFailure(vp.fgFailures,
+            "sl-ngx: frame generation needs the frame without interface, depth and motion vectors tagged, "
+            "and its output handed with the evaluate");
         return Result::eErrorMissingInputParameter;
     }
     const auto bExt = extentOf(*back), oExt = extentOf(*out), dExt = extentOf(*depth), mExt = extentOf(*mvec);
@@ -859,10 +926,11 @@ Result evaluateFg(VkCommandBuffer cmd, Viewport& vp, const sl::Constants& c, con
         if (NVSDK_NGX_FAILED(r) || !vp.fgHandle)
         {
             vp.fgHandle = nullptr;
-            LOG_ERROR("sl-ngx: NGX did not make frame generation for %ux%u (format %u) from %ux%u: %#x", bExt.width,
-                bExt.height, back->resource.nativeFormat, mExt.width, mExt.height, (unsigned)r);
+            logFailure(vp.fgFailures, "sl-ngx: NGX did not make frame generation for %ux%u (format %u) from %ux%u: %#x",
+                bExt.width, bExt.height, back->resource.nativeFormat, mExt.width, mExt.height, (unsigned)r);
             return Result::eErrorNGXFailed;
         }
+        ended(vp.fgFailures);
         vp.fgWidth = bExt.width;
         vp.fgHeight = bExt.height;
         vp.fgFormat = back->resource.nativeFormat;
@@ -945,7 +1013,7 @@ Result evaluateFg(VkCommandBuffer cmd, Viewport& vp, const sl::Constants& c, con
         // the feature is made and kept: eErrorComputeFailed says so, where a
         // failed creation above answers eErrorNGXFailed and keeps none, so
         // the caller knows whether the next evaluate makes it again
-        LOG_ERROR("sl-ngx: NGX frame generation failed: %#x", (unsigned)r);
+        logFailure(vp.fgFailures, "sl-ngx: NGX frame generation failed: %#x", (unsigned)r);
         return Result::eErrorComputeFailed;
     }
     if (++vp.fgFrameId == 1)
@@ -953,6 +1021,7 @@ Result evaluateFg(VkCommandBuffer cmd, Viewport& vp, const sl::Constants& c, con
                  "interface %s",
             bExt.width, bExt.height, mExt.width, mExt.height, o.mvecScale[0], o.mvecScale[1], (int)o.depthInverted,
             shown && hudless ? "from the hudless difference" : "none");
+    succeeded(vp.fgFailures, "frame generation");
     return Result::eOk;
 }
 
@@ -1425,7 +1494,8 @@ SL_NGX_EXPORT Result slEvaluateFeature(sl::Feature feature, const sl::FrameToken
     const Tag* exposure = findTag(tags, sl::kBufferTypeExposure);
     if (!colorIn || !colorOut || !depth || !mvec)
     {
-        LOG_ERROR("sl-ngx: evaluate needs colour in and out, depth and motion vectors tagged");
+        logFailure(
+            upscalerFailures(vp, rr), "sl-ngx: evaluate needs colour in and out, depth and motion vectors tagged");
         return Result::eErrorMissingInputParameter;
     }
     const Tag *albedo = nullptr, *specular = nullptr, *normals = nullptr, *roughness = nullptr;
@@ -1438,7 +1508,8 @@ SL_NGX_EXPORT Result slEvaluateFeature(sl::Feature feature, const sl::FrameToken
         roughness = packed ? nullptr : findTag(tags, sl::kBufferTypeRoughness);
         if (!albedo || !specular || !normals || (!packed && !roughness))
         {
-            LOG_ERROR("sl-ngx: Ray Reconstruction needs albedo, specular albedo and normals (and roughness) tagged");
+            logFailure(upscalerFailures(vp, rr),
+                "sl-ngx: Ray Reconstruction needs albedo, specular albedo and normals (and roughness) tagged");
             return Result::eErrorMissingInputParameter;
         }
     }
@@ -1562,9 +1633,10 @@ SL_NGX_EXPORT Result slEvaluateFeature(sl::Feature feature, const sl::FrameToken
         NVSDK_NGX_Parameter_SetVoidPointer(g.params, name, nullptr);
     if (NVSDK_NGX_FAILED(nr))
     {
-        LOG_ERROR("sl-ngx: NGX evaluate failed: %#x", (unsigned)nr);
+        logFailure(upscalerFailures(vp, rr), "sl-ngx: NGX evaluate failed: %#x", (unsigned)nr);
         return Result::eErrorNGXFailed;
     }
+    succeeded(upscalerFailures(vp, rr), rr ? "Ray Reconstruction" : "DLSS");
     return Result::eOk;
 }
 

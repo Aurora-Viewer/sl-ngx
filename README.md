@@ -61,6 +61,7 @@ tests/smoke /folder/with/the/models abandon  # DLSS again on a second device
 tests/smoke /folder/with/the/models fg     # Frame Generation
 tests/smoke /folder/with/the/models fg-abandon  # Frame Generation again on a second device
 tests/smoke /folder/with/the/models fg-evaluate-fails  # Frame Generation's first evaluate refused
+tests/smoke /folder/with/the/models fg-fails-run       # refused 601 times: two failure lines
 ```
 
 The presenter test needs SDL3 and opens a window; with the Vulkan
@@ -112,6 +113,11 @@ Differences from Streamline:
   errors before NGX is called. Submit the command buffer after an error
   too: making the feature records into it. DLSS and Ray Reconstruction
   still return `eErrorNGXFailed` for a refused evaluate, their feature kept.
+- **Failures in a row.** A failure that repeats each frame (a feature NGX
+  will not make, an evaluate it refuses, a missing tag) is logged at the
+  first and then once in 600 of the same line in a row, with the count; a
+  different line is logged at once, and the first success after them once.
+  Each viewport counts DLSS, Ray Reconstruction and Frame Generation apart.
 - Instead of Streamline's swapchain hooks and pacer, sl-ngx has a presenter
   of its own (`include/sl_ngx/present.h`, found with `dlsym`): the
   application gives it a surface it does not present to itself and, once
