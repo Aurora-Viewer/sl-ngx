@@ -148,6 +148,7 @@ static int fgAgain;     // "frame generation works again" lines
 static int fgMissing;   // "frame generation needs" lines
 static int fg601;       // refusal lines that say "(601 in a row)"
 static int fgFirst;     // "first frame generation" lines: one per feature's first frame taken
+static char fgAgainLine[256]; // the last "works again" line
 
 static void logMessage(sl::LogType type, const char* msg)
 {
@@ -157,7 +158,10 @@ static void logMessage(sl::LogType type, const char* msg)
     if (std::strstr(msg, "sl-ngx: NGX frame generation failed"))
         fgFailLines++;
     if (std::strstr(msg, "sl-ngx: frame generation works again"))
+    {
         fgAgain++;
+        std::snprintf(fgAgainLine, sizeof fgAgainLine, "%s", msg);
+    }
     if (std::strstr(msg, "sl-ngx: frame generation needs"))
         fgMissing++;
     if (std::strstr(msg, "sl-ngx: NGX frame generation failed") && std::strstr(msg, "(601 in a row)"))
@@ -368,10 +372,19 @@ static int frameGeneration(VkQueue queue, uint32_t family, bool free = true, int
         // the success after them once
         const int wantLines = (refusals - 1) / 600 + 1;
         const int wantMissing = refusals > 1 ? 1 : 0;
-        std::printf("features made: %d, failure lines: %d of %d refusals (want %d), missing-input lines: %d "
-                    "(want %d), works again: %d\n",
-            fgMade, fgFailLines, refusals, wantLines, fgMissing, wantMissing, fgAgain);
+        std::printf("features made: %d, first frames: %d, failure lines: %d of %d refusals (want %d), missing-input "
+                    "lines: %d (want %d), works again: %d\n",
+            fgMade, fgFirst, fgFailLines, refusals, wantLines, fgMissing, wantMissing, fgAgain);
         if (fgMade != 1 || fgFirst != 1 || fgFailLines != wantLines || fgMissing != wantMissing || fgAgain != 1)
+            bad++;
+        // the success line counts every failure, the missing output's too
+        const int failures = refusals + wantMissing;
+        char wantAgain[64];
+        if (failures > 1)
+            std::snprintf(wantAgain, sizeof wantAgain, "after %d failures in a row", failures);
+        else
+            std::snprintf(wantAgain, sizeof wantAgain, "after a failure");
+        if (!std::strstr(fgAgainLine, wantAgain))
             bad++;
         // the second line is the 601st refusal's, with its count
         if (refusals == 601 && fg601 != 1)

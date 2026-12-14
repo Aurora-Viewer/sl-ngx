@@ -116,10 +116,15 @@ Differences from Streamline:
   A new device (`slSetVulkanInfo`) leaves every feature behind with the
   old one: the next evaluate makes it, whatever the last one returned.
 - **Failures in a row.** A failure that repeats each frame (a feature NGX
-  will not make, an evaluate it refuses, a missing tag) is logged at the
-  first and then once in 600 of the same line in a row, with the count; a
-  different line is logged at once, and the first success after them once.
-  Each viewport counts DLSS, Ray Reconstruction and Frame Generation apart.
+  will not make, an evaluate it refuses, a missing tag, the optimal
+  settings refused) is logged at the first and then once in 600 of the
+  same line in a row, with the count of that line; lines are told apart by
+  their kind and code, not their sizes. A different line is logged at once,
+  and the first success after them once, with the count of every failure.
+  Each viewport counts DLSS, Ray Reconstruction and Frame Generation apart;
+  freeing a feature clears its count, and a feature an allocation makes
+  ends the repeat of a creation failure. The errors `slSetTagForFrame`
+  returns are logged each time.
 - Instead of Streamline's swapchain hooks and pacer, sl-ngx has a presenter
   of its own (`include/sl_ngx/present.h`, found with `dlsym`): the
   application gives it a surface it does not present to itself and, once
