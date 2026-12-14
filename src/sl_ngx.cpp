@@ -940,8 +940,11 @@ Result evaluateFg(VkCommandBuffer cmd, Viewport& vp, const sl::Constants& c, con
         NVSDK_NGX_Parameter_SetVoidPointer(g.params, name, nullptr);
     if (NVSDK_NGX_FAILED(r))
     {
+        // the feature is made and kept: eErrorComputeFailed says so, where a
+        // failed creation above answers eErrorNGXFailed and keeps none, so
+        // the caller knows whether the next evaluate makes it again
         LOG_ERROR("sl-ngx: NGX frame generation failed: %#x", (unsigned)r);
-        return Result::eErrorNGXFailed;
+        return Result::eErrorComputeFailed;
     }
     if (vp.fgFrameId == 1)
         LOG_INFO("sl-ngx: first frame generation: %ux%u from render %ux%u, motion scale %.1f %.1f, depth inverted %d, "

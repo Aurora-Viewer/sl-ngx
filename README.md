@@ -60,6 +60,7 @@ tests/smoke /folder/with/the/models rr     # Ray Reconstruction
 tests/smoke /folder/with/the/models abandon  # DLSS again on a second device
 tests/smoke /folder/with/the/models fg     # Frame Generation
 tests/smoke /folder/with/the/models fg-abandon  # Frame Generation again on a second device
+tests/smoke /folder/with/the/models fg-evaluate-fails  # Frame Generation's first evaluate refused
 ```
 
 The presenter test needs SDL3 and opens a window; with the Vulkan
@@ -102,7 +103,11 @@ Differences from Streamline:
   instead of interpolating it). Present the output, then the rendered
   frame. One generated frame per rendered frame, colour buffers in LDR.
   The feature is made at the first evaluate and again when the sizes or
-  format change; `slAllocateResources` does nothing for it.
+  format change; `slAllocateResources` does nothing for it. An evaluate
+  that fails returns `eErrorNGXFailed` when NGX did not make the feature
+  (none is kept; the next evaluate tries again) and `eErrorComputeFailed`
+  when the feature was made, or already there, and only the frame failed
+  (the feature is kept for the next evaluate).
 - Instead of Streamline's swapchain hooks and pacer, sl-ngx has a presenter
   of its own (`include/sl_ngx/present.h`, found with `dlsym`): the
   application gives it a surface it does not present to itself and, once
