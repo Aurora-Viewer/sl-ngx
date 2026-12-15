@@ -30,6 +30,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <iterator>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -64,6 +65,18 @@ namespace
 constexpr uint32_t kSlots = 3;
 constexpr uint64_t kReadyTimeoutNs = 1000000000ull;
 constexpr uint64_t kSleepTimeoutNs = 200000000ull;
+// A wait for the window this long means it takes no frames (`blocked`): past
+// a compositor's hitches with a window it shows (KWin on a busy GPU: again
+// and again up to 0.2 s, once 0.37), where the frame held is better shown
+// than dropped.
+constexpr auto kBlockedAfter = std::chrono::milliseconds(250);
+// It takes them again once this many in a row were presented with no wait of
+// kPrompt, shorter so that a window that takes a few a second stays blocked.
+// Fewer would be fooled by a window off screen, which takes some now and
+// then, and by a new swapchain, which takes the first few.
+constexpr auto kPrompt = std::chrono::milliseconds(100);
+constexpr uint32_t kUnblockedFrames = 8;
+constexpr uint32_t kWaits = 5; // SlngxWindowWait's values
 constexpr uint32_t kTimingQueue = 64;
 using Clock = std::chrono::steady_clock;
 
@@ -172,6 +185,17 @@ struct SlngxPresenter
     bool pacing = false;
     uint32_t paceStreak = 0; // frames in a row that would turn the pace on
     uint64_t pacedFrames = 0, paceTimeouts = 0;
+    // the window (slngxPresenterGetWindow): what the thread waits for now
+    // and since when, whether the window takes no frames and since when,
+    // the frames presented in a row without a long wait, and, for the log,
+    // the longest wait of each kind meanwhile
+    uint32_t waitingFor = SLNGX_WINDOW_WAIT_NONE;
+    Clock::time_point waitFrom{}, blockedFrom{};
+    bool blocked = false, waitedLong = false;
+    uint32_t promptFrames = 0;
+    uint64_t blocks = 0, windowDropped = 0, windowTimeouts[kWaits]{};
+    uint64_t droppedBefore = 0, timeoutsBefore = 0; // as it blocked
+    double longestMs[kWaits]{};
     // being destroyed: a pace under way returns
     bool ending = false;
 
@@ -616,26 +640,162 @@ void barrier(VkCommandBuffer cb, VkImage image, VkImageLayout from, VkImageLayou
     vkCmdPipelineBarrier(cb, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &b);
 }
 
+const char* waitName(uint32_t wait)
+{
+    switch (wait)
+    {
+    case SLNGX_WINDOW_WAIT_PRESENTED: return "an earlier present to be done";
+    case SLNGX_WINDOW_WAIT_IMAGE: return "a window image";
+    case SLNGX_WINDOW_WAIT_PRESENT: return "a present to return";
+    case SLNGX_WINDOW_WAIT_QUEUE: return "its queue, to release a frame";
+    default: return "nothing";
+    }
+}
+
+// The presenter's thread starts to wait for the window.
+void waitStart(SlngxPresenter* p, uint32_t wait)
+{
+    std::lock_guard<std::mutex> l(p->m);
+    p->waitingFor = wait;
+    p->waitFrom = Clock::now();
+}
+
+// Under m: the frames given up after kReadyTimeoutNs.
+uint64_t windowTimeouts(const SlngxPresenter* p)
+{
+    return p->windowTimeouts[SLNGX_WINDOW_WAIT_IMAGE] + p->windowTimeouts[SLNGX_WINDOW_WAIT_PRESENTED];
+}
+
+// Under m: the wait under way has lasted kBlockedAfter or more. Whether the
+// window was not blocked before: to be said (sayBlocked) without m, which
+// the application's log callback may need.
+bool block(SlngxPresenter* p)
+{
+    if (p->blocked)
+        return false;
+    p->blocked = true;
+    p->promptFrames = 0;
+    p->blockedFrom = p->waitFrom;
+    p->blocks++;
+    p->droppedBefore = p->windowDropped;
+    p->timeoutsBefore = windowTimeouts(p);
+    std::fill(std::begin(p->longestMs), std::end(p->longestMs), 0.0);
+    // the window sets the pace now, not the presenter: a pace would only
+    // wait for frames that are not handed over
+    p->pacing = false;
+    p->paceStreak = 0;
+    p->cv.notify_all();
+    return true;
+}
+
+void sayBlocked(uint32_t wait)
+{
+    PLOG_INFO("sl-ngx presenter: the window takes no frames (waiting for %s)", waitName(wait));
+}
+
+void waitEnd(SlngxPresenter* p)
+{
+    std::unique_lock<std::mutex> l(p->m);
+    const auto waited = Clock::now() - p->waitFrom;
+    const uint32_t wait = p->waitingFor;
+    const bool say = waited >= kBlockedAfter && block(p);
+    if (waited >= kPrompt)
+        p->waitedLong = true;
+    double& longest = p->longestMs[p->waitingFor];
+    longest = std::max(longest, std::chrono::duration<double, std::milli>(waited).count());
+    p->waitingFor = SLNGX_WINDOW_WAIT_NONE;
+    l.unlock();
+    if (say)
+        sayBlocked(wait);
+}
+
+// Whether a wait that can be given up goes on. It is given up at once on a
+// lost device; for a newer frame past kBlockedAfter, past kPrompt of a window
+// already blocked; for a pause or the end past kPrompt, at once of a window
+// already blocked; and at kReadyTimeoutNs, so that a frame handed over is
+// released in bounded time with none after it.
+bool waitOn(SlngxPresenter* p)
+{
+    std::unique_lock<std::mutex> l(p->m);
+    if (p->lost)
+        return false;
+    const auto waited = Clock::now() - p->waitFrom;
+    const bool leave = p->paused || p->stop || p->ending;
+    const uint32_t wait = p->waitingFor;
+    const bool known = p->blocked; // (before this wait says so)
+    const bool say = waited >= kBlockedAfter && block(p), late = waited >= std::chrono::nanoseconds(kReadyTimeoutNs);
+    if (late)
+        p->windowTimeouts[wait]++;
+    const bool on = !late && !(leave && (known || waited >= kPrompt)) &&
+        (p->queued.empty() || waited < (known ? kPrompt : kBlockedAfter));
+    l.unlock();
+    if (say)
+        sayBlocked(wait);
+    return on;
+}
+
+// A frame was presented: the window takes frames again after enough of
+// them in a row without a long wait.
+void framePresented(SlngxPresenter* p)
+{
+    std::unique_lock<std::mutex> l(p->m);
+    if (!p->blocked)
+        return;
+    p->promptFrames = p->waitedLong ? 0 : p->promptFrames + 1;
+    if (p->promptFrames < kUnblockedFrames)
+        return;
+    p->blocked = false;
+    // the pace's averages hold the wait for the window: they start over
+    p->paceStreak = 0;
+    p->queuedAvgMs = p->idleAvgMs = p->readyWaitAvgMs = 0;
+    const double seconds = std::chrono::duration<double>(Clock::now() - p->blockedFrom).count();
+    const uint64_t dropped = p->windowDropped - p->droppedBefore, late = windowTimeouts(p) - p->timeoutsBefore;
+    double longest[kWaits];
+    std::copy(std::begin(p->longestMs), std::end(p->longestMs), longest);
+    l.unlock();
+    PLOG_INFO("sl-ngx presenter: the window takes frames again after %.1f s, %llu dropped, %llu of them after 1 s; longest waits: image %.0f ms, "
+              "earlier present %.0f ms, present call %.0f ms, queue %.0f ms",
+        seconds, (unsigned long long)dropped, (unsigned long long)late, longest[SLNGX_WINDOW_WAIT_IMAGE], longest[SLNGX_WINDOW_WAIT_PRESENTED],
+        longest[SLNGX_WINDOW_WAIT_PRESENT], longest[SLNGX_WINDOW_WAIT_QUEUE]);
+}
+
 // vkAcquireNextImageKHR and vkQueuePresentKHR take the swapchain for
 // themselves (externally synchronised), and Reflex's calls on it come from
 // the application's thread: both run under swapLock, the acquire polled so
-// that the lock is never held while it waits for an image.
+// that the lock is never held while it waits for an image. VK_TIMEOUT: the
+// wait was given up (waitOn).
 VkResult acquire(SlngxPresenter* p, VkSemaphore semaphore, uint32_t& index)
 {
-    const auto until = Clock::now() + std::chrono::nanoseconds(kReadyTimeoutNs);
+    waitStart(p, SLNGX_WINDOW_WAIT_IMAGE);
+    VkResult r;
     for (;;)
     {
-        VkResult r;
         {
             std::lock_guard<std::mutex> l(p->swapLock);
             r = vkAcquireNextImageKHR(p->dev, p->swapchain, 0, semaphore, VK_NULL_HANDLE, &index);
         }
         if (r != VK_NOT_READY && r != VK_TIMEOUT)
-            return r;
-        if (Clock::now() >= until)
-            return VK_TIMEOUT;
+            break;
+        r = VK_TIMEOUT;
+        if (!waitOn(p))
+            break;
         std::this_thread::sleep_for(std::chrono::microseconds(200));
     }
+    waitEnd(p);
+    return r;
+}
+
+// Waits for a half's present fence, which a present of kSlots frames ago
+// signals. VK_TIMEOUT: the wait was given up (waitOn).
+VkResult waitPresentFence(SlngxPresenter* p, VkFence fence)
+{
+    waitStart(p, SLNGX_WINDOW_WAIT_PRESENTED);
+    VkResult r;
+    do
+        r = vkWaitForFences(p->dev, 1, &fence, VK_TRUE, 1000000ull);
+    while (r == VK_TIMEOUT && waitOn(p));
+    waitEnd(p);
+    return r;
 }
 
 // A suboptimal swapchain is remade where the surface changed size, or once
@@ -667,8 +827,8 @@ void fail(SlngxPresenter* p, VkResult r)
     p->stats.lastError = r;
 }
 
-// The results a frame may stop on with the presenter going on: a late
-// image or report (VK_TIMEOUT), a minimised window (VK_NOT_READY), a
+// The results a frame may stop on with the presenter going on: a window
+// that takes no frames (VK_TIMEOUT), a minimised one (VK_NOT_READY), a
 // swapchain to remake (VK_ERROR_OUT_OF_DATE_KHR, VK_SUBOPTIMAL_KHR). Any
 // other error stops the presenter.
 bool transient(VkResult r)
@@ -687,7 +847,7 @@ VkResult presentOne(SlngxPresenter* p, uint32_t slot, int h, const SlngxPresentI
     {
         // this half's present fence, before anything is acquired: a late
         // one leaves nothing pending behind it
-        VkResult w = vkWaitForFences(p->dev, 1, &s.presented[h], VK_TRUE, kReadyTimeoutNs);
+        VkResult w = waitPresentFence(p, s.presented[h]);
         if (w != VK_SUCCESS)
             return w;
         s.presentPending[h] = false;
@@ -845,6 +1005,7 @@ VkResult presentOne(SlngxPresenter* p, uint32_t slot, int h, const SlngxPresentI
     pi.swapchainCount = 1;
     pi.pSwapchains = &p->swapchain;
     pi.pImageIndices = &index;
+    waitStart(p, SLNGX_WINDOW_WAIT_PRESENT);
     {
         // A FIFO present can block until a display slot frees, and holds
         // swapLock meanwhile: Reflex calls on the application's thread wait
@@ -861,6 +1022,7 @@ VkResult presentOne(SlngxPresenter* p, uint32_t slot, int h, const SlngxPresentI
         if ((r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) && timed)
             p->timingPending++;
     }
+    waitEnd(p);
     (void)markerId;
     // a present the presentation engine rejected with these is enqueued all
     // the same (VK_KHR_swapchain_maintenance1), and signals its fence
@@ -911,6 +1073,21 @@ void stopOnError(SlngxPresenter* p, VkResult r, const SlngxPresentFrame& f)
     p->stats.lastError = r;
 }
 
+// A half of the frame was not presented: what is said of it. A window that
+// takes no frames (VK_TIMEOUT) is no error: it is said once, as it starts
+// and ends (block), and counted.
+void halfStopped(SlngxPresenter* p, VkResult r, const SlngxPresentFrame& f)
+{
+    if (r == VK_TIMEOUT)
+    {
+        std::lock_guard<std::mutex> l(p->m);
+        p->windowDropped++;
+        p->promptFrames = 0;
+    }
+    else if (r != VK_NOT_READY)
+        stopOnError(p, r, f);
+}
+
 // The frame is not presented: release it (unless its final submit already
 // does, or the device is lost) and count it skipped.
 void skipFrame(SlngxPresenter* p, const SlngxPresentFrame& f, bool releaseSubmitted)
@@ -924,7 +1101,10 @@ void skipFrame(SlngxPresenter* p, const SlngxPresentFrame& f, bool releaseSubmit
     {
         // the frame before signals `released` on the GPU: a host signal
         // ahead of it would move the timeline backwards
-        if (vkQueueWaitIdle(p->queue) == VK_ERROR_DEVICE_LOST)
+        waitStart(p, SLNGX_WINDOW_WAIT_QUEUE);
+        const VkResult idle = vkQueueWaitIdle(p->queue);
+        waitEnd(p);
+        if (idle == VK_ERROR_DEVICE_LOST)
             fail(p, VK_ERROR_DEVICE_LOST);
         else
             hostRelease(p, f);
@@ -952,6 +1132,8 @@ constexpr uint32_t kPaceStreak = 10;
 
 void paceGate(SlngxPresenter* p, double readyWaitMs)
 {
+    if (p->blocked)
+        return; // the window sets the pace (block)
     auto avg = [](double& a, double v) { a = a * 0.9 + v * 0.1; };
     avg(p->queuedAvgMs, p->takenQueuedMs);
     avg(p->readyWaitAvgMs, readyWaitMs);
@@ -1068,6 +1250,10 @@ void process(SlngxPresenter* p, const SlngxPresentFrame& f)
     else
         p->lastRealId = realId;
     const uint64_t generatedId = realId ? realId - 1 : 0;
+    {
+        std::lock_guard<std::mutex> l(p->m);
+        p->waitedLong = false;
+    }
 
     bool released = false;
     if (f.generated.image)
@@ -1075,8 +1261,7 @@ void process(SlngxPresenter* p, const SlngxPresentFrame& f)
         r = presentOne(p, slot, 0, f.generated, generatedId, realId, nullptr, released);
         if (r != VK_SUCCESS)
         {
-            if (r != VK_NOT_READY)
-                stopOnError(p, r, f);
+            halfStopped(p, r, f);
             skipFrame(p, f, false);
             return;
         }
@@ -1085,10 +1270,11 @@ void process(SlngxPresenter* p, const SlngxPresentFrame& f)
     r = presentOne(p, slot, 1, f.real, realId, realId, &f, released);
     if (r != VK_SUCCESS)
     {
-        if (r != VK_NOT_READY)
-            stopOnError(p, r, f);
+        halfStopped(p, r, f);
         skipFrame(p, f, released);
+        return;
     }
+    framePresented(p);
 }
 
 void run(SlngxPresenter* p)
@@ -1794,6 +1980,26 @@ SL_NGX_EXPORT VkResult slngxPresenterGetPace(SlngxPresenter* p, SlngxPresenterPa
     out->readyWaitMs = (float)p->readyWaitAvgMs;
     out->pacedFrames = p->pacedFrames;
     out->paceTimeouts = p->paceTimeouts;
+    return VK_SUCCESS;
+}
+
+SL_NGX_EXPORT VkResult slngxPresenterGetWindow(SlngxPresenter* p, SlngxPresenterWindow* out)
+{
+    if (!p || !out || out->version != SLNGX_WINDOW_VERSION)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (!live(p))
+        return VK_ERROR_DEVICE_LOST;
+    // never swapLock: a present that blocks holds it
+    std::lock_guard<std::mutex> l(p->m);
+    const auto waited = p->waitingFor ? Clock::now() - p->waitFrom : Clock::duration::zero();
+    // (a present or a queue that blocks cannot say so itself until it is done)
+    out->blocked = p->blocked || waited >= kBlockedAfter ? 1 : 0;
+    out->waitingFor = p->waitingFor;
+    out->waitMs = std::chrono::duration<float, std::milli>(waited).count();
+    out->blocks = p->blocks;
+    out->framesDropped = p->windowDropped;
+    out->imageTimeouts = p->windowTimeouts[SLNGX_WINDOW_WAIT_IMAGE];
+    out->presentedTimeouts = p->windowTimeouts[SLNGX_WINDOW_WAIT_PRESENTED];
     return VK_SUCCESS;
 }
 

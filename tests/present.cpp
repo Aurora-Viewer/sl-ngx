@@ -6,7 +6,10 @@
 //
 //   tests/present [frames]
 //   tests/present swap
-// Runs: Reflex off; the viewer's configuration (VK_NV_low_latency2 alone,
+//   tests/present blocked
+// Runs: Reflex off; a window that takes no frames, then takes them again
+// (the acquire answers VK_NOT_READY from this test's own
+// vkAcquireNextImageKHR; "blocked" runs only this); the viewer's configuration (VK_NV_low_latency2 alone,
 // images held in TRANSFER_SRC_OPTIMAL, real frames first, a frame number
 // that repeats); a Reflex frame limit; the error codes of create and of
 // frames that break the contract; generated and real frames; real
@@ -36,6 +39,9 @@
 #include "sl/sl_reflex.h"
 #include "sl_ngx/present.h"
 
+#include <dlfcn.h>
+
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -71,6 +77,9 @@ namespace
 {
 
 int failures = 0;
+// the images the window still gives, -1: as many as asked for
+// (vkAcquireNextImageKHR below)
+std::atomic<int> images{-1};
 std::atomic<int> validationErrors{0};
 
 void check(bool ok, const char* what)
@@ -185,13 +194,17 @@ void barrier(VkCommandBuffer cb, VkImage image, VkImageLayout from, VkImageLayou
         nullptr, 1, &b);
 }
 
-void waitValue(const Gpu& g, VkSemaphore s, uint64_t v)
+bool waitValue(const Gpu& g, VkSemaphore s, uint64_t v, uint64_t atMostMs = 5000)
 {
     VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
     wi.semaphoreCount = 1;
     wi.pSemaphores = &s;
     wi.pValues = &v;
-    VK(vkWaitSemaphores(g.dev, &wi, 5000000000ull));
+    const VkResult r = vkWaitSemaphores(g.dev, &wi, atMostMs * 1000000ull);
+    if (r != VK_TIMEOUT)
+        VK(r);
+    check(r == VK_SUCCESS, "a frame handed over is released in time");
+    return r == VK_SUCCESS;
 }
 
 uint64_t value(const Gpu& g, VkSemaphore s)
@@ -356,12 +369,200 @@ SlngxPresenter* makePresenter(const Gpu& g, VkSurfaceKHR surface, uint32_t bits)
     return p;
 }
 
+double msSince(std::chrono::steady_clock::time_point t)
+{
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+}
+
+// A window that takes no frames: frames given up for newer ones, a pause
+// and the end that do not wait for it, and frames shown again after it.
+void blockedWindow(const Gpu& g, VkSurfaceKHR surface, Run& run)
+{
+    // found by name, as an application must: an older library has none
+    auto getWindow = (PFN_slngxPresenterGetWindow)dlsym(RTLD_DEFAULT, "slngxPresenterGetWindow");
+    check(getWindow, "blocked: slngxPresenterGetWindow is there");
+    SlngxPresenter* p = makePresenter(g, surface, g.presenterBits);
+    auto window = [&] {
+        SlngxPresenterWindow w{SLNGX_WINDOW_VERSION};
+        if (getWindow)
+            VK(getWindow(p, &w));
+        return w;
+    };
+    const auto ms = [](int n) { std::this_thread::sleep_for(std::chrono::milliseconds(n)); };
+    const auto prompt = [&](int n) {
+        for (int i = 0; i < n; i++)
+        {
+            run.frame(p, true);
+            waitValue(g, run.released, run.n);
+        }
+        ms(60);
+    };
+    {
+        SlngxPresenterWindow w{SLNGX_WINDOW_VERSION + 1};
+        check(getWindow && getWindow(p, &w) == VK_ERROR_INITIALIZATION_FAILED, "blocked: another version is refused");
+    }
+    for (int i = 0; i < 30; i++)
+        run.frame(p, true);
+    waitValue(g, run.released, run.n);
+    auto w = window();
+    check(!w.blocked && !w.blocks && !w.framesDropped, "a window that takes frames is not blocked");
+
+    // frames go on: each is given up for the next, none waits for long
+    images = 0;
+    double longest = 0;
+    const uint64_t timeoutsBefore = run.timeouts;
+    for (int i = 0; i < 20; i++)
+    {
+        const auto t = std::chrono::steady_clock::now();
+        run.frame(p, true);
+        longest = std::max(longest, msSince(t));
+    }
+    w = window();
+    std::printf("  blocked: the longest of 20 frames %.1f ms, waiting for %u since %.1f ms, %llu dropped\n", longest,
+        w.waitingFor, w.waitMs, (unsigned long long)w.framesDropped);
+    check(longest < 350 && run.timeouts == timeoutsBefore, "blocked: frames are taken without a long wait");
+    check(w.blocked == 1 && w.blocks == 1 && w.framesDropped > 10, "blocked: the window is reported, the old frames dropped");
+
+    // no frame follows: the last is released after a second, the window
+    // stays blocked
+    const auto last = std::chrono::steady_clock::now();
+    waitValue(g, run.released, run.n);
+    ms(20);
+    w = window();
+    std::printf("  blocked: the last frame released after %.0f ms, waiting for %u\n", msSince(last), w.waitingFor);
+    check(msSince(last) < 1500 && w.imageTimeouts == 1, "blocked: a frame with none after it is released after a second");
+    check(w.blocked == 1 && w.waitingFor == SLNGX_WINDOW_WAIT_NONE, "blocked: it stays blocked with no frame to show");
+
+    // a pause gives up the wait
+    run.frame(p, true);
+    ms(130);
+    auto t = std::chrono::steady_clock::now();
+    VK(slngxPresenterPause(p));
+    const double paused = msSince(t);
+    check(paused < 100 && value(g, run.released) == run.n, "blocked: a pause does not wait for the window");
+    slngxPresenterResume(p);
+    std::printf("  blocked: a pause took %.1f ms\n", paused);
+
+    // images again: blocked until enough frames went through
+    images = -1;
+    const uint64_t shown = stats(p).realPresented, dropped = window().framesDropped;
+    run.frame(p, true);
+    waitValue(g, run.released, run.n);
+    ms(5);
+    check(window().blocked == 1, "unblocked: one frame shown is not enough");
+    prompt(12);
+    w = window();
+    check(!w.blocked && w.framesDropped == dropped && stats(p).realPresented == shown + 13,
+        "unblocked: every frame is shown again and the window takes frames");
+    check(stats(p).lastError == VK_SUCCESS, "blocked: a window that takes no frames is not an error");
+
+    // the generated frame shown, no image for the real one: the frame is
+    // released all the same
+    {
+        const auto before = stats(p);
+        images = 1;
+        run.frame(p, true);
+        const bool released = waitValue(g, run.released, run.n, 2000);
+        ms(20);
+        const auto after = stats(p);
+        check(released && after.generatedPresented == before.generatedPresented + 1 &&
+                after.realPresented == before.realPresented && after.framesSkipped == before.framesSkipped + 1,
+            "blocked: a frame whose real half found no image is released");
+        // ("in a row": it was dropped after some presented)
+        images = -1;
+        prompt(7);
+        images = 0;
+        run.frame(p, true);
+        waitValue(g, run.released, run.n, 2000);
+        images = -1;
+        prompt(2);
+        check(window().blocked == 1, "blocked: a frame dropped starts the count again");
+    }
+
+    // a window that takes a few frames a second, as one off screen may, is
+    // not taken for shown
+    {
+        const auto before = window();
+        for (int i = 0; i < 12; i++)
+        {
+            images = 0;
+            run.frame(p, true);
+            ms(150);
+            images = 2;
+            waitValue(g, run.released, run.n);
+        }
+        w = window();
+        check(w.blocked == 1 && w.blocks == before.blocks && w.framesDropped == before.framesDropped,
+            "blocked: a window that takes 6 frames a second stays so, its frames shown");
+    }
+
+    // a shown window's hitches (KWin's on a busy GPU): no frame is dropped
+    images = -1;
+    prompt(12);
+    {
+        const auto before = window();
+        for (int i = 0; i < 6; i++)
+        {
+            images = 0;
+            run.frame(p, true);
+            run.frame(p, true);
+            ms(120);
+            images = -1;
+            prompt(4);
+        }
+        w = window();
+        std::printf("  six hitches of 120 ms: blocked %llu times, %llu dropped\n", (unsigned long long)(w.blocks - before.blocks),
+            (unsigned long long)(w.framesDropped - before.framesDropped));
+        check(!w.blocked && w.blocks == before.blocks && w.framesDropped == before.framesDropped,
+            "a window that hitches is not blocked");
+    }
+
+    images = 0;
+    run.frame(p, true);
+    waitValue(g, run.released, run.n, 2000);
+    // blocked already, a pause as a wait starts returns at once
+    images = 0;
+    run.frame(p, true);
+    ms(20);
+    t = std::chrono::steady_clock::now();
+    VK(slngxPresenterPause(p));
+    const double early = msSince(t);
+    std::printf("  blocked: a pause as the wait starts took %.1f ms\n", early);
+    check(early < 50 && value(g, run.released) == run.n, "blocked: a pause as the wait starts returns at once");
+    slngxPresenterResume(p);
+
+    // the end gives up the wait
+    run.frame(p, true);
+    ms(130);
+    t = std::chrono::steady_clock::now();
+    slngxPresenterDestroy(p);
+    const double ended = msSince(t);
+    images = -1;
+    std::printf("  blocked: the end took %.1f ms\n", ended);
+    check(ended < 300 && value(g, run.released) == run.n, "blocked: the end does not wait for the window");
+}
+
 } // namespace
+
+// The library's calls come here first (the executable's symbols do), and go
+// on to the loader's.
+extern "C" __attribute__((visibility("default"))) VkResult vkAcquireNextImageKHR(
+    VkDevice dev, VkSwapchainKHR swapchain, uint64_t timeout, VkSemaphore semaphore, VkFence fence, uint32_t* index)
+{
+    static const auto next = (PFN_vkAcquireNextImageKHR)dlsym(RTLD_NEXT, "vkAcquireNextImageKHR");
+    if (images == 0)
+        return VK_NOT_READY;
+    const VkResult r = next(dev, swapchain, timeout, semaphore, fence, index);
+    if ((r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) && images > 0)
+        images--;
+    return r;
+}
 
 int main(int argc, char** argv)
 {
     const bool swapMode = argc > 1 && !std::strcmp(argv[1], "swap");
-    const int frames = argc > 1 && !swapMode ? std::atoi(argv[1]) : 240;
+    const bool blockedMode = argc > 1 && !std::strcmp(argv[1], "blocked");
+    const int frames = argc > 1 && !swapMode && !blockedMode ? std::atoi(argv[1]) : 240;
     if (!SDL_Init(SDL_INIT_VIDEO))
     {
         std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
@@ -659,6 +860,14 @@ int main(int argc, char** argv)
     sl::ReflexOptions o{};
     o.mode = sl::ReflexMode::eLowLatency;
     SL(api.setOptions(o));
+
+    blockedWindow(g, surface, run);
+    if (blockedMode)
+    {
+        std::printf("%d failure(s), %d validation error(s)\n", failures, (int)validationErrors);
+        SL(slShutdown());
+        return failures || validationErrors ? 1 : 0;
+    }
 
     // the viewer's configuration: VK_NV_low_latency2 alone, the images held
     // in TRANSFER_SRC_OPTIMAL, a fresh presenter whose first frames come
