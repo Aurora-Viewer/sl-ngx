@@ -407,7 +407,10 @@ void blockedWindow(const Gpu& g, VkSurfaceKHR surface, Run& run)
             run.frame(p, true);
             waitValue(g, run.released, run.n);
         }
-        ms(60);
+        // a frame is released by its copy, before its present returns and
+        // it is counted: a pause waits for that
+        VK(slngxPresenterPause(p));
+        slngxPresenterResume(p);
     };
     {
         SlngxPresenterWindow w{SLNGX_WINDOW_VERSION + 1};
