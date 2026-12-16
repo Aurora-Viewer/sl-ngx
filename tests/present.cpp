@@ -1225,6 +1225,8 @@ int main(int argc, char** argv)
     {
         p = makePresenter(g, surface, g.presenterBits);
         run.frame(p, true);
+        // a pause drops a frame the presenter has not taken up yet
+        waitValue(g, run.released, run.n);
         VK(slngxPresenterPause(p));
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
         auto sc = stats(p);
