@@ -94,7 +94,8 @@ typedef struct SlngxPresenterStats
 {
     uint32_t version;           // SLNGX_PRESENTER_VERSION
     uint64_t framesAccepted;    // by slngxPresent
-    uint64_t framesSkipped;     // released unread (their ready came late, or the presenter paused or stopped)
+    uint64_t framesSkipped;     // released without the rendered frame shown (their ready came late, the
+                                // window took no frames, or the presenter paused or stopped)
     uint64_t generatedPresented, realPresented;
     uint64_t generatedShown, realShown; // with present timing: the frames the display started to show
     uint32_t presentTiming;     // 1: the shown counts are measured
@@ -128,9 +129,10 @@ VkResult slngxPresenterCreate(const SlngxPresenterDesc* desc, SlngxPresenter** p
 // VK_ERROR_DEVICE_LOST: the device is lost or the presenter was ended.
 // Any other: the presenter stopped on that error; destroy it (and, for
 // VK_ERROR_SURFACE_LOST_KHR, make a new surface). A frame stops on a late
-// `ready` or swapchain image (VK_TIMEOUT), a minimised window, or a
-// swapchain out of date or suboptimal, and the presenter goes on; on any
-// other error (a lost surface, no memory, a lost device) it stops.
+// `ready`, a window that takes no frames (slngxPresenterGetWindow) or is
+// minimised, or a swapchain out of date or suboptimal, and the presenter
+// goes on; on any other error (a lost surface, no memory, a lost device) it
+// stops.
 VkResult slngxPresent(SlngxPresenter* presenter, const SlngxPresentFrame* frame, uint64_t timeoutNs);
 
 // The size the swapchain is made at next, where the surface leaves it to
@@ -206,6 +208,52 @@ typedef struct SlngxPresenterPaceStats
 // VK_ERROR_DEVICE_LOST: the presenter was ended.
 VkResult slngxPresenterGetPace(SlngxPresenter* presenter, SlngxPresenterPaceStats* stats);
 
+// The window. A compositor may take no frames from a window it does not
+// show (off screen, covered), or one now and then. The presenter then waits,
+// for a swapchain image mostly, and cannot release the frame it holds. Once
+// a wait has lasted 250 ms the window is `blocked`. The presenter drops
+// (releases, unshown) the frame it holds:
+// - for a newer one handed over, once the wait has lasted 250 ms, or 100 ms
+//   of a window blocked before it;
+// - for a pause or the end, once it has lasted 100 ms, or at once of a window
+//   blocked before it;
+// - with none of these, once it has lasted 1 s.
+// `blocked` ends after eight frames in a row presented without a wait of
+// 100 ms. Meanwhile an application does best to render a frame
+// for the window only once the presenter has released every one before it
+// (its `released` timeline), without waiting for that: it then renders about
+// one frame a second that is not shown, holds up nothing else it draws, and
+// shows its frames again as soon as the window takes them.
+#define SLNGX_WINDOW_VERSION 1
+
+typedef enum SlngxWindowWait
+{
+    SLNGX_WINDOW_WAIT_NONE = 0,
+    SLNGX_WINDOW_WAIT_PRESENTED = 1, // an earlier present's fence (SLNGX_DEVICE_SWAPCHAIN_MAINTENANCE1)
+    SLNGX_WINDOW_WAIT_IMAGE = 2,     // a swapchain image
+    SLNGX_WINDOW_WAIT_PRESENT = 3,   // vkQueuePresentKHR to return: not given up for a newer frame
+    SLNGX_WINDOW_WAIT_QUEUE = 4      // the presenter's queue, to release a frame it drops: nor this one
+} SlngxWindowWait;
+
+typedef struct SlngxPresenterWindow
+{
+    uint32_t version;           // SLNGX_WINDOW_VERSION
+    uint32_t blocked;           // 1: the window takes no frames, or did until a moment ago
+    uint32_t waitingFor;        // SlngxWindowWait, at this moment
+    float waitMs;               // that wait so far
+    uint64_t blocks;            // the times the window became blocked
+    uint64_t framesDropped;     // given up, for a newer frame, a pause, the end, or after 1 s
+    uint64_t imageTimeouts;     // the waits of 1 s, by what they waited for
+    uint64_t presentedTimeouts;
+} SlngxPresenterWindow;
+
+// Cheap enough for every frame. It waits for no window, only for a Reflex or
+// PCL call under way on another thread, which a vkQueuePresentKHR that blocks
+// can hold up. From any thread, but not during slngxPresenterDestroy.
+// VK_ERROR_INITIALIZATION_FAILED: a null argument or another version.
+// VK_ERROR_DEVICE_LOST: the presenter was ended.
+VkResult slngxPresenterGetWindow(SlngxPresenter* presenter, SlngxPresenterWindow* window);
+
 typedef VkResult (*PFN_slngxPresenterCreate)(const SlngxPresenterDesc*, SlngxPresenter**);
 typedef VkResult (*PFN_slngxPresent)(SlngxPresenter*, const SlngxPresentFrame*, uint64_t);
 typedef void (*PFN_slngxPresenterResize)(SlngxPresenter*, uint32_t, uint32_t);
@@ -215,6 +263,7 @@ typedef void (*PFN_slngxPresenterDestroy)(SlngxPresenter*);
 typedef VkResult (*PFN_slngxPresenterGetStats)(SlngxPresenter*, SlngxPresenterStats*);
 typedef VkResult (*PFN_slngxPresenterPace)(SlngxPresenter*, uint32_t, uint64_t);
 typedef VkResult (*PFN_slngxPresenterGetPace)(SlngxPresenter*, SlngxPresenterPaceStats*);
+typedef VkResult (*PFN_slngxPresenterGetWindow)(SlngxPresenter*, SlngxPresenterWindow*);
 
 #ifdef __cplusplus
 }
