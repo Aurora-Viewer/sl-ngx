@@ -147,9 +147,10 @@ Differences from Streamline:
   `presentWait2` is not used yet. A window the compositor takes no frames
   from (off screen, covered) does not hold the application up: past a wait
   of 250 ms the presenter drops the frame it holds for a newer one, and
-  `slngxPresenterGetWindow` says so, for the application to draw none
-  meanwhile. The calling contract (queue families,
-  formats, frame numbers, error codes) is in `present.h`.
+  `slngxPresenterGetWindow` says so. The application then goes on with one
+  frame at a time, each once the one before is released: the window counts
+  as taking frames again only after eight were shown. The calling contract
+  (queue families, formats, frame numbers, error codes) is in `present.h`.
 - Reflex and PCL need the presenter: they use `VK_NV_low_latency2` on its
   swapchain, with the present id `2 × frame + 2` (the rendered frame's
   present), and do nothing without one. `slReflexSleep` returns at once
