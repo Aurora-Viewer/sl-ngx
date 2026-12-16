@@ -80,6 +80,8 @@ int failures = 0;
 // the images the window still gives, -1: as many as asked for
 // (vkAcquireNextImageKHR below)
 std::atomic<int> images{-1};
+// the presents answered as out of date, though made (vkQueuePresentKHR below)
+std::atomic<int> rejects{0};
 std::atomic<int> validationErrors{0};
 
 void check(bool ok, const char* what)
@@ -207,6 +209,16 @@ bool waitValue(const Gpu& g, VkSemaphore s, uint64_t v, uint64_t atMostMs = 5000
     return r == VK_SUCCESS;
 }
 
+// The same where the images are written again, or the value after it is
+// signalled, next: not while the presenter still holds the frame.
+void mustRelease(const Gpu& g, VkSemaphore s, uint64_t v)
+{
+    if (waitValue(g, s, v))
+        return;
+    std::fprintf(stderr, "frame %llu was not released: the test cannot go on\n", (unsigned long long)v);
+    std::exit(1);
+}
+
 uint64_t value(const Gpu& g, VkSemaphore s)
 {
     uint64_t v = 0;
@@ -256,7 +268,7 @@ struct Run
         n++;
         // the set comes back once the presenter released the frame three before
         if (n > kSets)
-            waitValue(g, released, n - kSets);
+            mustRelease(g, released, n - kSets);
         FrameSet& s = sets[n % kSets];
         // and once our own clear of it is done (a frame released unread may be released before)
         VK(vkWaitForFences(g.dev, 1, &s.fence, VK_TRUE, 5000000000ull));
@@ -317,7 +329,7 @@ struct Run
         {
             // not taken: the release is ours, after the frame before's
             timeouts++;
-            waitValue(g, released, n - 1);
+            mustRelease(g, released, n - 1);
             vkQueueWaitIdle(g.queue);
             VkSemaphoreSignalInfo sig{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
             sig.semaphore = released;
@@ -477,6 +489,20 @@ void blockedWindow(const Gpu& g, VkSurfaceKHR surface, Run& run)
         images = -1;
         prompt(2);
         check(window().blocked == 1, "blocked: a frame dropped starts the count again");
+        prompt(5);
+        rejects = 1;
+        prompt(1);
+        check(!rejects && window().blocked == 1, "blocked: a frame the window rejects is not one it takes");
+        prompt(7);
+        check(window().blocked == 1, "blocked: and it starts the count again");
+        prompt(1);
+        check(!window().blocked, "unblocked: after eight frames in a row");
+        // blocked again, for what follows
+        images = 0;
+        run.frame(p, true);
+        waitValue(g, run.released, run.n, 2000);
+        images = -1;
+        check(window().blocked == 1, "blocked: again");
     }
 
     // a window that takes a few frames a second, as one off screen may, is
@@ -556,6 +582,16 @@ extern "C" __attribute__((visibility("default"))) VkResult vkAcquireNextImageKHR
     if ((r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) && images > 0)
         images--;
     return r;
+}
+
+extern "C" __attribute__((visibility("default"))) VkResult vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info)
+{
+    static const auto next = (PFN_vkQueuePresentKHR)dlsym(RTLD_NEXT, "vkQueuePresentKHR");
+    const VkResult r = next(queue, info);
+    if (r != VK_SUCCESS || rejects <= 0)
+        return r;
+    rejects--;
+    return VK_ERROR_OUT_OF_DATE_KHR;
 }
 
 int main(int argc, char** argv)

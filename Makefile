@@ -34,6 +34,6 @@ tests/smoke-build: libsl_ngx.so
 # needs SDL3 (a window to present to)
 tests/present-build: libsl_ngx.so
 	$(CXX) -std=c++17 -Wall -Wno-deprecated-declarations -Iinclude tests/present.cpp -L. -lsl_ngx \
-		-Wl,-rpath,'$$ORIGIN/..' $$(pkg-config --cflags --libs sdl3) -lvulkan -o tests/present
+		-Wl,-rpath,'$$ORIGIN/..' $$(pkg-config --cflags --libs sdl3) -lvulkan -ldl -o tests/present
 
 .PHONY: tests/present-build

@@ -187,11 +187,12 @@ struct SlngxPresenter
     uint64_t pacedFrames = 0, paceTimeouts = 0;
     // the window (slngxPresenterGetWindow): what the thread waits for now
     // and since when, whether the window takes no frames and since when,
-    // the frames presented in a row without a long wait, and, for the log,
-    // the longest wait of each kind meanwhile
+    // the frames presented in a row without a long wait (notPrompt: not the
+    // one under way), and, for the log, the longest wait of each kind
+    // meanwhile
     uint32_t waitingFor = SLNGX_WINDOW_WAIT_NONE;
     Clock::time_point waitFrom{}, blockedFrom{};
-    bool blocked = false, waitedLong = false;
+    bool blocked = false, notPrompt = false;
     uint32_t promptFrames = 0;
     uint64_t blocks = 0, windowDropped = 0, windowTimeouts[kWaits]{};
     uint64_t droppedBefore = 0, timeoutsBefore = 0; // as it blocked
@@ -700,7 +701,7 @@ void waitEnd(SlngxPresenter* p)
     const uint32_t wait = p->waitingFor;
     const bool say = waited >= kBlockedAfter && block(p);
     if (waited >= kPrompt)
-        p->waitedLong = true;
+        p->notPrompt = true;
     double& longest = p->longestMs[p->waitingFor];
     longest = std::max(longest, std::chrono::duration<double, std::milli>(waited).count());
     p->waitingFor = SLNGX_WINDOW_WAIT_NONE;
@@ -741,7 +742,7 @@ void framePresented(SlngxPresenter* p)
     std::unique_lock<std::mutex> l(p->m);
     if (!p->blocked)
         return;
-    p->promptFrames = p->waitedLong ? 0 : p->promptFrames + 1;
+    p->promptFrames = p->notPrompt ? 0 : p->promptFrames + 1;
     if (p->promptFrames < kUnblockedFrames)
         return;
     p->blocked = false;
@@ -1053,10 +1054,12 @@ VkResult presentOne(SlngxPresenter* p, uint32_t slot, int h, const SlngxPresentI
         r = VK_SUCCESS;
     }
 #endif
-    if (shown)
     {
         std::lock_guard<std::mutex> l(p->m);
-        (h ? p->stats.realPresented : p->stats.generatedPresented)++;
+        if (shown)
+            (h ? p->stats.realPresented : p->stats.generatedPresented)++;
+        else
+            p->notPrompt = true;
     }
     return r;
 }
@@ -1082,7 +1085,6 @@ void halfStopped(SlngxPresenter* p, VkResult r, const SlngxPresentFrame& f)
     {
         std::lock_guard<std::mutex> l(p->m);
         p->windowDropped++;
-        p->promptFrames = 0;
     }
     else if (r != VK_NOT_READY)
         stopOnError(p, r, f);
@@ -1111,6 +1113,7 @@ void skipFrame(SlngxPresenter* p, const SlngxPresentFrame& f, bool releaseSubmit
     }
     std::lock_guard<std::mutex> l(p->m);
     p->stats.framesSkipped++;
+    p->promptFrames = 0;
 }
 
 // Under m, once a frame taken is ready: whether the presenter sets the pace,
@@ -1252,7 +1255,7 @@ void process(SlngxPresenter* p, const SlngxPresentFrame& f)
     const uint64_t generatedId = realId ? realId - 1 : 0;
     {
         std::lock_guard<std::mutex> l(p->m);
-        p->waitedLong = false;
+        p->notPrompt = false;
     }
 
     bool released = false;

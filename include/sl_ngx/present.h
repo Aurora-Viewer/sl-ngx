@@ -211,11 +211,15 @@ VkResult slngxPresenterGetPace(SlngxPresenter* presenter, SlngxPresenterPaceStat
 // The window. A compositor may take no frames from a window it does not
 // show (off screen, covered), or one now and then. The presenter then waits,
 // for a swapchain image mostly, and cannot release the frame it holds. Once
-// a wait has lasted 250 ms the window is `blocked`: the presenter drops
-// (releases, unshown) the frame it holds as soon as a newer one is handed
-// over, or a pause or the end is asked for, and with neither once that wait
-// has lasted 1 s. `blocked` ends after eight frames in a row presented
-// without one of 100 ms. Meanwhile an application does best to render a frame
+// a wait has lasted 250 ms the window is `blocked`. The presenter drops
+// (releases, unshown) the frame it holds:
+// - for a newer one handed over, once the wait has lasted 250 ms, or 100 ms
+//   of a window blocked before it;
+// - for a pause or the end, once it has lasted 100 ms, or at once of a window
+//   blocked before it;
+// - with none of these, once it has lasted 1 s.
+// `blocked` ends after eight frames in a row presented without a wait of
+// 100 ms. Meanwhile an application does best to render a frame
 // for the window only once the presenter has released every one before it
 // (its `released` timeline), without waiting for that: it then renders about
 // one frame a second that is not shown, holds up nothing else it draws, and
