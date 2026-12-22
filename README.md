@@ -57,6 +57,7 @@ To check it on your GPU:
 make tests/smoke-build DLSS_SDK=/path/to/DLSS
 tests/smoke /folder/with/the/models        # DLSS
 tests/smoke /folder/with/the/models rr     # Ray Reconstruction
+tests/smoke /folder/with/the/models rr-guides  # the same with its two optional guides tagged
 tests/smoke /folder/with/the/models abandon  # DLSS again on a second device
 tests/smoke /folder/with/the/models fg     # Frame Generation
 tests/smoke /folder/with/the/models fg-abandon  # Frame Generation again on a second device
@@ -90,6 +91,13 @@ below). Through `slGetFeatureFunction`:
 `sl_dlss_d.h` work as they do with Streamline. `kFeatureReflex`
 (`slReflexSetOptions`, `slReflexSleep`, `slReflexGetState`) and
 `kFeaturePCL` (`slPCLSetMarker`) work on the presenter's swapchain (below).
+
+Ray Reconstruction reads two more tags where the application gives them,
+as Streamline does: `kBufferTypeSpecularHitDistance`, how far the
+reflected rays went, and `kBufferTypeResponsivityMask`, how far each pixel
+should follow the new frame over the history (NVIDIA's guide has it for
+preset F). Without them nothing changes; the log says which are tagged,
+once per change.
 
 Differences from Streamline:
 

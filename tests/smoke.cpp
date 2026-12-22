@@ -2,8 +2,12 @@
 // only, on a real NVIDIA Vulkan device. Upscales a flat colour and checks
 // the output took it on.
 //
-//   tests/smoke <model folder> [rr|both|abandon|fg|fg-abandon|fg-evaluate-fails|fg-fails-run|optimal-refused|exposure|auto-exposure|late-exposure]
-// "both" runs Ray Reconstruction, then DLSS, on one device. "abandon" runs
+//   tests/smoke <model folder> [rr|rr-guides|both|abandon|fg|fg-abandon|fg-evaluate-fails|fg-fails-run|optimal-refused|exposure|auto-exposure|late-exposure]
+// "rr-guides" runs Ray Reconstruction with its two optional guides tagged,
+// the reflections' hit distance and the responsivity mask, each for the first
+// half of the run: the log must name both while they are tagged, neither once
+// they are not, and once each. "both" runs Ray Reconstruction, then DLSS, on
+// one device. "abandon" runs
 // DLSS on one device, leaves its feature there and runs DLSS again on a
 // second device (as after a device loss: no NGX call on the first);
 // "fg-abandon" does the same with Frame Generation. "fg-evaluate-fails"
@@ -164,12 +168,18 @@ static int fgFirst;     // "first frame generation" lines: one per feature's fir
 static char fgAgainLine[256]; // the last "works again" line
 static int optimalFailLines; // "no optimal settings" or "no render size" lines
 static int optimalAgain;     // "the optimal settings query works again" lines
+static int guidesOn;         // "optional guides" lines that name both as tagged
+static int guidesOff;        // "optional guides" lines that name neither
 
 static void logMessage(sl::LogType type, const char* msg)
 {
     std::fprintf(stderr, "[sl %d] %s\n", (int)type, msg);
     if (std::strstr(msg, " feature made, "))
         upscalerMade++;
+    if (std::strstr(msg, "optional guides: hit distance tagged, responsivity mask tagged"))
+        guidesOn++;
+    if (std::strstr(msg, "optional guides: hit distance none, responsivity mask none"))
+        guidesOff++;
     if (std::strstr(msg, "sl-ngx: frame generation made"))
         fgMade++;
     if (std::strstr(msg, "sl-ngx: NGX frame generation failed"))
@@ -420,11 +430,12 @@ int main(int argc, char** argv)
 {
     if (argc < 2)
     {
-        std::fprintf(stderr, "usage: %s <model folder> [rr|both|abandon|fg|fg-abandon|fg-evaluate-fails|fg-fails-run|optimal-refused|exposure|auto-exposure|late-exposure]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <model folder> [rr|rr-guides|both|abandon|fg|fg-abandon|fg-evaluate-fails|fg-fails-run|optimal-refused|exposure|auto-exposure|late-exposure]\n", argv[0]);
         return 1;
     }
     std::vector<sl::Feature> features = {sl::kFeatureDLSS};
-    if (argc > 2 && std::strcmp(argv[2], "rr") == 0)
+    const bool rrGuides = argc > 2 && std::strcmp(argv[2], "rr-guides") == 0;
+    if (rrGuides || (argc > 2 && std::strcmp(argv[2], "rr") == 0))
         features = {sl::kFeatureDLSS_RR};
     else if (argc > 2 && std::strcmp(argv[2], "both") == 0)
         features = {sl::kFeatureDLSS_RR, sl::kFeatureDLSS};
@@ -671,6 +682,8 @@ int main(int argc, char** argv)
     Image albedo = makeImage(renderW, renderH, VK_FORMAT_R8G8B8A8_UNORM, in, VK_IMAGE_ASPECT_COLOR_BIT);
     Image specular = makeImage(renderW, renderH, VK_FORMAT_R8G8B8A8_UNORM, in, VK_IMAGE_ASPECT_COLOR_BIT);
     Image normals = makeImage(renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT, in, VK_IMAGE_ASPECT_COLOR_BIT);
+    Image hitDistance = makeImage(renderW, renderH, VK_FORMAT_R16_SFLOAT, in, VK_IMAGE_ASPECT_COLOR_BIT);
+    Image responsivity = makeImage(renderW, renderH, VK_FORMAT_R16_SFLOAT, in, VK_IMAGE_ASPECT_COLOR_BIT);
     Image exposureImage = makeImage(1, 1, VK_FORMAT_R32_SFLOAT, in, VK_IMAGE_ASPECT_COLOR_BIT);
     Image output = makeImage(outW, outH, VK_FORMAT_R16G16B16A16_SFLOAT,
         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
@@ -731,13 +744,15 @@ int main(int argc, char** argv)
     clear(albedo, {{1, 1, 1, 1}});
     clear(specular, {{0.04f, 0.04f, 0.04f, 1}});
     clear(normals, {{0, 0, 1, 0.5f}});
+    clear(hitDistance, {{10, 0, 0, 0}});
+    clear(responsivity, {{1, 0, 0, 0}});
     clear(exposureImage, {{1, 0, 0, 0}});
     clear(output, {{0, 0, 0, 0}});
     barrier(cmd, depth, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkClearDepthStencilValue far{1.0f, 0};
     VkImageSubresourceRange drange{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
     vkCmdClearDepthStencilImage(cmd, depth.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &far, 1, &drange);
-    for (Image* im : {&color, &motion, &albedo, &specular, &normals, &exposureImage})
+    for (Image* im : {&color, &motion, &albedo, &specular, &normals, &hitDistance, &responsivity, &exposureImage})
         barrier(cmd, *im, C, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     barrier(cmd, depth, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -748,6 +763,7 @@ int main(int argc, char** argv)
     sl::Resource rColor = resourceOf(color, RO), rDepth = resourceOf(depth, RO), rMotion = resourceOf(motion, RO),
                  rOut = resourceOf(output, VK_IMAGE_LAYOUT_GENERAL), rAlbedo = resourceOf(albedo, RO),
                  rSpec = resourceOf(specular, RO), rNormals = resourceOf(normals, RO),
+                 rHit = resourceOf(hitDistance, RO), rResponsivity = resourceOf(responsivity, RO),
                  rExposure = resourceOf(exposureImage, RO);
     const auto L = sl::ResourceLifecycle::eValidUntilEvaluate;
     sl::Extent inExt{0, 0, renderW, renderH}, outExt{0, 0, outW, outH};
@@ -765,6 +781,12 @@ int main(int argc, char** argv)
         tags.push_back(sl::ResourceTag(&rAlbedo, sl::kBufferTypeAlbedo, L, &inExt));
         tags.push_back(sl::ResourceTag(&rSpec, sl::kBufferTypeSpecularAlbedo, L, &inExt));
         tags.push_back(sl::ResourceTag(&rNormals, sl::kBufferTypeNormalRoughness, L, &inExt));
+    }
+    if (rrGuides)
+    {
+        // last, so that they can be dropped halfway
+        tags.push_back(sl::ResourceTag(&rHit, sl::kBufferTypeSpecularHitDistance, L, &inExt));
+        tags.push_back(sl::ResourceTag(&rResponsivity, sl::kBufferTypeResponsivityMask, L, &inExt));
     }
 
     sl::Constants c{};
@@ -839,6 +861,8 @@ int main(int argc, char** argv)
                 h = st.optimalRenderHeight;
             }
             std::printf("performance: render %ux%u\n", w, h);
+            if (rrGuides)
+                tags.resize(tags.size() - 2);
             inExt = {0, 0, w, h};
             for (auto& t : tags)
                 if (t.type != sl::kBufferTypeScalingOutputColor && t.type != sl::kBufferTypeExposure)
@@ -899,6 +923,12 @@ int main(int argc, char** argv)
     std::printf("features made: %d (want %d)\n", upscalerMade, wantMade);
     if (upscalerMade != wantMade)
         bad++;
+    if (rrGuides)
+    {
+        std::printf("optional guides named: %d, then not: %d (want 1, 1)\n", guidesOn, guidesOff);
+        if (guidesOn != 1 || guidesOff != 1)
+            bad++;
+    }
 
     uint16_t* px = nullptr;
     VK(vkMapMemory(dev, readbackMem, 0, VK_WHOLE_SIZE, 0, (void**)&px));
