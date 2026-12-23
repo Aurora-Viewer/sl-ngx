@@ -157,6 +157,7 @@ struct SlngxPresenter
     float tsPeriodNs = 0;
     Slot slots[kSlots];
     uint32_t nextSlot = 0;
+    bool slotLate = false; // the next slot's last copy ran past kReadyTimeoutNs: said once
 
     VkSemaphore sleepSem = VK_NULL_HANDLE;
     uint64_t sleepValue = 0; // the last value a Reflex sleep was given (under gp and swapLock)
@@ -1119,6 +1120,31 @@ void skipFrame(SlngxPresenter* p, const SlngxPresentFrame& f, bool releaseSubmit
     p->promptFrames = 0;
 }
 
+// The same for a frame none of which was submitted, without a wait for the
+// queue, which may be stuck: the release is a submit of its own there, so
+// the GPU signals it after the frames before, and not before it is done
+// with them. Where that submit fails the presenter stops, the frame
+// unreleased (drain's rule).
+void dropFrame(SlngxPresenter* p, const SlngxPresentFrame& f)
+{
+    if (f.released)
+    {
+        VkTimelineSemaphoreSubmitInfo ts{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+        ts.signalSemaphoreValueCount = 1;
+        ts.pSignalSemaphoreValues = &f.releasedValue;
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.pNext = &ts;
+        si.signalSemaphoreCount = 1;
+        si.pSignalSemaphores = &f.released;
+        const VkResult r = vkQueueSubmit(p->queue, 1, &si, VK_NULL_HANDLE);
+        if (r != VK_SUCCESS)
+            stopOnError(p, r, f);
+    }
+    std::lock_guard<std::mutex> l(p->m);
+    p->stats.framesSkipped++;
+    p->promptFrames = 0;
+}
+
 // Under m, once a frame taken is ready: whether the presenter sets the pace,
 // so that slngxPresenterPace makes the next frame wait for it. It does when
 // the frames wait in its queue while their `ready` has come before it takes
@@ -1183,9 +1209,12 @@ void process(SlngxPresenter* p, const SlngxPresentFrame& f)
     if (r != VK_SUCCESS)
     {
         if (r == VK_TIMEOUT)
+        {
             PLOG_WARN("sl-ngx presenter: frame %u not ready after 1 s, released unshown", f.frame);
-        else
-            stopOnError(p, r, f);
+            dropFrame(p, f);
+            return;
+        }
+        stopOnError(p, r, f);
         skipFrame(p, f, false);
         return;
     }
@@ -1228,15 +1257,21 @@ void process(SlngxPresenter* p, const SlngxPresentFrame& f)
         }
     }
     const uint32_t slot = p->nextSlot;
-    p->nextSlot = (p->nextSlot + 1) % kSlots;
     // the slot's last frame must be done before its command buffers and
-    // acquire semaphores are used again
+    // acquire semaphores are used again: until it is, frames are dropped,
+    // each after this wait, and the slot stays the next
     r = vkWaitForFences(p->dev, 1, &p->slots[slot].fence, VK_TRUE, kReadyTimeoutNs);
     if (r == VK_TIMEOUT)
     {
-        PLOG_WARN("sl-ngx presenter: copy of frame %u's slot still running after 1 s", f.frame);
-        r = vkQueueWaitIdle(p->queue);
+        if (!p->slotLate)
+            PLOG_WARN("sl-ngx presenter: an earlier copy still running after 1 s, frame %u and those after it "
+                "released unshown until it ends", f.frame);
+        p->slotLate = true;
+        dropFrame(p, f);
+        return;
     }
+    p->slotLate = false;
+    p->nextSlot = (p->nextSlot + 1) % kSlots;
     if (r != VK_SUCCESS)
     {
         stopOnError(p, r, f);

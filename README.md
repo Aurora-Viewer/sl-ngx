@@ -77,6 +77,8 @@ validation and fails on any error:
 ```bash
 make tests/present-build DLSS_SDK=/path/to/DLSS
 tests/present
+tests/present blocked   # only a window that takes no frames
+tests/present late      # only a Reflex sleep and a copy that do not end in time
 ```
 
 ## What is implemented
@@ -158,7 +160,10 @@ Differences from Streamline:
   of 250 ms the presenter drops the frame it holds for a newer one, and
   `slngxPresenterGetWindow` says so. The application then goes on with one
   frame at a time, each once the one before is released: the window counts
-  as taking frames again only after eight were shown. The calling contract
+  as taking frames again only after eight were shown. A frame whose `ready`
+  is a second late, or whose copy needs a slot the GPU has kept for a second,
+  is dropped too, and released by the GPU after the frames before it: the
+  presenter's thread does not wait for the queue. The calling contract
   (queue families, formats, frame numbers, error codes) is in `present.h`.
 - Reflex and PCL need the presenter: they use `VK_NV_low_latency2` on its
   swapchain, with the present id `2 × frame + 2` (the rendered frame's

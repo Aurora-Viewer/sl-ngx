@@ -94,8 +94,9 @@ typedef struct SlngxPresenterStats
 {
     uint32_t version;           // SLNGX_PRESENTER_VERSION
     uint64_t framesAccepted;    // by slngxPresent
-    uint64_t framesSkipped;     // released without the rendered frame shown (their ready came late, the
-                                // window took no frames, or the presenter paused or stopped)
+    uint64_t framesSkipped;     // released without the rendered frame shown (their ready came late, an
+                                // earlier copy still ran, the window took no frames, or the presenter
+                                // paused or stopped)
     uint64_t generatedPresented, realPresented;
     uint64_t generatedShown, realShown; // with present timing: the frames the display started to show
     uint32_t presentTiming;     // 1: the shown counts are measured
@@ -129,10 +130,11 @@ VkResult slngxPresenterCreate(const SlngxPresenterDesc* desc, SlngxPresenter** p
 // VK_ERROR_DEVICE_LOST: the device is lost or the presenter was ended.
 // Any other: the presenter stopped on that error; destroy it (and, for
 // VK_ERROR_SURFACE_LOST_KHR, make a new surface). A frame stops on a late
-// `ready`, a window that takes no frames (slngxPresenterGetWindow) or is
-// minimised, or a swapchain out of date or suboptimal, and the presenter
-// goes on; on any other error (a lost surface, no memory, a lost device) it
-// stops.
+// `ready` or an earlier copy still on the GPU (each after 1 s; it is then
+// released once the GPU is done with the frames before it), a window that
+// takes no frames (slngxPresenterGetWindow) or is minimised, or a swapchain
+// out of date or suboptimal, and the presenter goes on; on any other error
+// (a lost surface, no memory, a lost device) it stops.
 VkResult slngxPresent(SlngxPresenter* presenter, const SlngxPresentFrame* frame, uint64_t timeoutNs);
 
 // The size the swapchain is made at next, where the surface leaves it to

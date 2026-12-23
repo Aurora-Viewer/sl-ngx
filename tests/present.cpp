@@ -11,8 +11,9 @@
 // Runs: Reflex off; a window that takes no frames, then takes them again
 // (the acquire answers VK_NOT_READY from this test's own
 // vkAcquireNextImageKHR; "blocked" runs only this); a Reflex sleep the
-// driver does not end (this test's own vkWaitSemaphores; "late" runs only
-// this); the viewer's configuration (VK_NV_low_latency2 alone,
+// driver does not end, a copy still on the GPU after 1 s (this test's own
+// vkWaitSemaphores and vkWaitForFences) and a frame never ready ("late" runs
+// only these); the viewer's configuration (VK_NV_low_latency2 alone,
 // images held in TRANSFER_SRC_OPTIMAL, real frames first, a frame number
 // that repeats); a Reflex frame limit; the error codes of create and of
 // frames that break the contract; generated and real frames; real
@@ -89,6 +90,9 @@ std::atomic<int> rejects{0};
 // (vkWaitSemaphores below)
 thread_local bool sleeping = false;
 std::chrono::steady_clock::time_point sleepsUntil{};
+// the presenter's waits of 1 s for a slot's last copy answered as timed out
+// (vkWaitForFences below), and the waits for a whole queue made (vkQueueWaitIdle)
+std::atomic<int> lateCopies{0}, queueWaits{0};
 std::atomic<int> validationErrors{0};
 
 void check(bool ok, const char* what)
@@ -272,6 +276,7 @@ struct Run
     VkResult frame(SlngxPresenter* p, bool generated, VkSemaphore readyOverride = VK_NULL_HANDLE,
         uint64_t timeoutNs = 2000000000ull)
     {
+        SDL_PumpEvents(); // or the desktop takes the window for a hung one
         n++;
         // the set comes back once the presenter released the frame three before
         if (n > kSets)
@@ -609,6 +614,52 @@ void lateSleep(const Gpu& g, VkSurfaceKHR surface, Run& run)
     slngxPresenterDestroy(p);
 }
 
+// A copy still on the GPU after 1 s, and a frame whose `ready` never comes:
+// the frame is released with no wait for the queue, and the ones after it
+// are shown.
+void lateCopy(const Gpu& g, VkSurfaceKHR surface, Run& run)
+{
+    SlngxPresenter* p = makePresenter(g, surface, g.presenterBits);
+    for (int i = 0; i < 10; i++)
+        run.frame(p, true);
+    waitValue(g, run.released, run.n);
+    // a frame is released before it is counted: a pause waits for that
+    VK(slngxPresenterPause(p));
+    slngxPresenterResume(p);
+    const auto before = stats(p);
+    int waitsBefore = queueWaits;
+    lateCopies = 2;
+    const auto t = std::chrono::steady_clock::now();
+    for (int i = 0; i < 2; i++)
+    {
+        run.frame(p, true);
+        waitValue(g, run.released, run.n);
+    }
+    std::printf("  two late copies: released after %.0f ms, %d waits for the queue\n", msSince(t), queueWaits - waitsBefore);
+    check(lateCopies == 0 && msSince(t) < 2500 && queueWaits == waitsBefore,
+        "late: a frame whose slot's copy still runs is released after 1 s, with no wait for the queue");
+    run.frame(p, true);
+    waitValue(g, run.released, run.n);
+    waitsBefore = queueWaits;
+    const auto t2 = std::chrono::steady_clock::now();
+    VkSemaphore never = timeline(g);
+    run.frame(p, true, never);
+    waitValue(g, run.released, run.n);
+    check(msSince(t2) < 1500 && queueWaits == waitsBefore,
+        "late: a frame never ready is released after 1 s, with no wait for the queue");
+    for (int i = 0; i < 10; i++)
+        run.frame(p, true);
+    waitValue(g, run.released, run.n);
+    VK(slngxPresenterPause(p));
+    slngxPresenterResume(p);
+    const auto after = stats(p);
+    check(after.framesSkipped == before.framesSkipped + 3 && after.realPresented == before.realPresented + 11 &&
+            after.lastError == VK_SUCCESS,
+        "late: the frames after it are shown");
+    slngxPresenterDestroy(p);
+    vkDestroySemaphore(g.dev, never, nullptr);
+}
+
 } // namespace
 
 // The library's calls come here first (the executable's symbols do), and go
@@ -643,6 +694,24 @@ extern "C" __attribute__((visibility("default"))) VkResult vkWaitSemaphores(
         return next(dev, info, timeout);
     std::this_thread::sleep_for(std::chrono::nanoseconds(timeout));
     return VK_TIMEOUT;
+}
+
+extern "C" __attribute__((visibility("default"))) VkResult vkWaitForFences(
+    VkDevice dev, uint32_t count, const VkFence* fences, VkBool32 all, uint64_t timeout)
+{
+    static const auto next = (PFN_vkWaitForFences)dlsym(RTLD_NEXT, "vkWaitForFences");
+    if (count != 1 || timeout != 1000000000ull || lateCopies <= 0)
+        return next(dev, count, fences, all, timeout);
+    lateCopies--;
+    std::this_thread::sleep_for(std::chrono::nanoseconds(timeout));
+    return VK_TIMEOUT;
+}
+
+extern "C" __attribute__((visibility("default"))) VkResult vkQueueWaitIdle(VkQueue queue)
+{
+    static const auto next = (PFN_vkQueueWaitIdle)dlsym(RTLD_NEXT, "vkQueueWaitIdle");
+    queueWaits++;
+    return next(queue);
 }
 
 int main(int argc, char** argv)
@@ -952,7 +1021,10 @@ int main(int argc, char** argv)
     if (!lateMode)
         blockedWindow(g, surface, run);
     if (!blockedMode)
+    {
         lateSleep(g, surface, run);
+        lateCopy(g, surface, run);
+    }
     if (blockedMode || lateMode)
     {
         std::printf("%d failure(s), %d validation error(s)\n", failures, (int)validationErrors);
