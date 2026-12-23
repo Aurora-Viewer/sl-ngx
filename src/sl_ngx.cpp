@@ -53,9 +53,9 @@ namespace
 
 using sl::Result;
 
-// How many frame tokens after its last use a feature replaced inside
-// slEvaluateFeature is kept before NGX releases it (Streamline keeps three
-// frames in flight).
+// How many frame tokens after its last use a replaced feature is kept at
+// least (Streamline keeps three frames in flight). Tokens say nothing of the
+// GPU, which may be further behind: Retired::done does.
 constexpr uint64_t kReleaseAfterFrames = 4;
 constexpr uint32_t kTokenRing = 16;
 constexpr uint32_t kFramesKept = 8;
@@ -132,10 +132,18 @@ struct Viewport
     bool fgRefused = false;
 };
 
+// A feature replaced by another: released once the GPU is done with it.
 struct Retired
 {
     NVSDK_NGX_Handle* handle;
-    uint64_t after;
+    uint64_t after; // the token before which it is kept whatever the GPU did
+    // set by the GPU in the command buffer that replaced the feature, once
+    // it is through every command before the replacement: the feature's last
+    // evaluate too, submitted earlier on that queue. None where it could not
+    // be made.
+    VkEvent done;
+    uint32_t viewport;
+    sl::Feature feature;
 };
 
 struct State
@@ -168,6 +176,10 @@ struct State
 
     std::map<uint32_t, Viewport> viewports;
     std::vector<Retired> retired;
+    // the events of features released, destroyed only with the device idle
+    // (stopNgx): the command buffer that sets one may still run after it is
+    // set, or be yet to run. The set ones are used again, the others not.
+    std::vector<VkEvent> events, eventsUnset;
 
     // NGX's optimal settings by (feature, mode, output width, height)
     struct Optimal
@@ -323,17 +335,83 @@ void releaseNow(NVSDK_NGX_Handle* handle)
     }
 }
 
-void releaseDue(bool all)
+// Whether the GPU is done with a replaced feature. Never waits. False for
+// good where the command buffer that replaced it was never submitted, or
+// the device is lost: slFreeResources or slShutdown releases it then, or
+// it stays with the device (abandonNgx).
+bool gpuDone(const Retired& r)
+{
+    return r.done && vkGetEventStatus(g.device, r.done) == VK_EVENT_SET;
+}
+
+void releaseRetired(const Retired& r)
+{
+    if (r.done)
+        (gpuDone(r) ? g.events : g.eventsUnset).push_back(r.done);
+    releaseNow(r.handle);
+}
+
+// The features replaced whose last use is over.
+void releaseDue()
 {
     std::vector<Retired> kept;
     for (auto& r : g.retired)
     {
-        if (all || g.issued >= r.after)
-            releaseNow(r.handle);
+        if (g.issued >= r.after && gpuDone(r))
+        {
+            releaseRetired(r);
+            LOG_INFO("sl-ngx: a replaced feature released");
+        }
         else
             kept.push_back(r);
     }
     g.retired.swap(kept);
+}
+
+// One viewport's, of one feature: the caller says the GPU is done with them.
+void releaseRetiredOf(uint32_t viewport, sl::Feature feature)
+{
+    std::vector<Retired> kept;
+    for (auto& r : g.retired)
+    {
+        if (r.viewport == viewport && r.feature == feature)
+            releaseRetired(r);
+        else
+            kept.push_back(r);
+    }
+    g.retired.swap(kept);
+}
+
+// Keeps a feature `cmd` replaces until the GPU is done with it. `cmd` is
+// outside a render pass, as NGX needs it.
+void retire(VkCommandBuffer cmd, const Viewport& vp, sl::Feature feature, NVSDK_NGX_Handle* handle)
+{
+    Retired r{handle, g.issued + kReleaseAfterFrames, VK_NULL_HANDLE, 0, feature};
+    for (auto& [id, v] : g.viewports)
+        if (&v == &vp)
+            r.viewport = id;
+    VkResult made;
+    if (!g.events.empty())
+    {
+        r.done = g.events.back();
+        g.events.pop_back();
+        made = vkResetEvent(g.device, r.done);
+        if (made != VK_SUCCESS)
+            g.eventsUnset.push_back(r.done);
+    }
+    else
+    {
+        VkEventCreateInfo ci{VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+        made = vkCreateEvent(g.device, &ci, nullptr, &r.done);
+    }
+    if (made == VK_SUCCESS)
+        vkCmdSetEvent(cmd, r.done, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    else
+    {
+        r.done = VK_NULL_HANDLE;
+        LOG_WARN("sl-ngx: no event for a replaced feature (%d): kept until its viewport is freed", made);
+    }
+    g.retired.push_back(r);
 }
 
 void stopNgx()
@@ -347,7 +425,16 @@ void stopNgx()
         releaseNow(vp.fgHandle);
         vp.fgHandle = nullptr;
     }
-    releaseDue(true);
+    // the device is idle (slShutdown)
+    for (auto& r : g.retired)
+        releaseRetired(r);
+    g.retired.clear();
+    for (auto* events : {&g.events, &g.eventsUnset})
+    {
+        for (VkEvent e : *events)
+            vkDestroyEvent(g.device, e, nullptr);
+        events->clear();
+    }
     if (g.params)
         NVSDK_NGX_VULKAN_DestroyParameters(g.params);
     g.params = nullptr;
@@ -371,6 +458,8 @@ void abandonNgx()
         kept += (vp.handle ? 1 : 0) + (vp.fgHandle ? 1 : 0);
     g.viewports.clear();
     g.retired.clear();
+    g.events.clear();
+    g.eventsUnset.clear();
     g.params = nullptr;
     g.optimal.clear();
     g.dlssOptimalFailures = g.rrOptimalFailures = Failures{};
@@ -691,7 +780,7 @@ Result create(VkCommandBuffer cmd, Viewport& vp, const Shape& s)
         return Result::eErrorNGXFailed;
     }
     if (vp.handle)
-        g.retired.push_back({vp.handle, g.issued + kReleaseAfterFrames});
+        retire(cmd, vp, vp.shape.feature, vp.handle);
     vp.handle = handle;
     vp.shape = s;
     LOG_INFO("sl-ngx: %s feature made, %ux%u to %ux%u, mode %u, flags %#x, presets %u %u %u %u %u %u%s",
@@ -919,7 +1008,7 @@ Result evaluateFg(VkCommandBuffer cmd, Viewport& vp, const sl::Constants& c, con
         vp.fgRenderHeight != mExt.height)
     {
         if (vp.fgHandle)
-            g.retired.push_back({vp.fgHandle, g.issued + kReleaseAfterFrames});
+            retire(cmd, vp, sl::kFeatureDLSS_G, vp.fgHandle);
         vp.fgHandle = nullptr;
         NVSDK_NGX_DLSSG_Create_Params p{};
         p.Width = bExt.width;
@@ -1328,7 +1417,7 @@ SL_NGX_EXPORT Result slGetNewFrameToken(sl::FrameToken*& token, const uint32_t* 
     if (frameIndex)
         g.frameCounter = *frameIndex;
     g.issued++;
-    releaseDue(false);
+    releaseDue();
     token = &t;
     return Result::eOk;
 }
@@ -1461,7 +1550,8 @@ SL_NGX_EXPORT Result slAllocateResources(sl::CommandBuffer* cmdBuffer, sl::Featu
     return r;
 }
 
-// The caller makes sure the GPU is done with the viewport's last evaluate.
+// The caller makes sure the GPU is done with the viewport's last evaluate
+// and allocation.
 SL_NGX_EXPORT Result slFreeResources(sl::Feature feature, const sl::ViewportHandle& viewport)
 {
     std::lock_guard<std::mutex> l(g.lock);
@@ -1472,6 +1562,8 @@ SL_NGX_EXPORT Result slFreeResources(sl::Feature feature, const sl::ViewportHand
     auto it = g.viewports.find((uint32_t)viewport);
     if (it == g.viewports.end())
         return Result::eOk;
+    // those it replaced were last used before that evaluate
+    releaseRetiredOf(it->first, feature);
     if (feature == sl::kFeatureDLSS_G)
     {
         releaseNow(it->second.fgHandle);

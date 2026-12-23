@@ -65,6 +65,9 @@ namespace
 constexpr uint32_t kSlots = 3;
 constexpr uint64_t kReadyTimeoutNs = 1000000000ull;
 constexpr uint64_t kSleepTimeoutNs = 200000000ull;
+// The longest slReflexSleep waits for the driver, on top of the frame limit:
+// far past any sleep between frames that go on.
+constexpr auto kSleepLimit = std::chrono::seconds(5);
 // A wait for the window this long means it takes no frames (`blocked`): past
 // a compositor's hitches with a window it shows (KWin on a busy GPU: again
 // and again up to 0.2 s, once 0.37), where the frame held is better shown
@@ -154,6 +157,7 @@ struct SlngxPresenter
     float tsPeriodNs = 0;
     Slot slots[kSlots];
     uint32_t nextSlot = 0;
+    bool slotLate = false; // the next slot's last copy ran past kReadyTimeoutNs: said once
 
     VkSemaphore sleepSem = VK_NULL_HANDLE;
     uint64_t sleepValue = 0; // the last value a Reflex sleep was given (under gp and swapLock)
@@ -1116,6 +1120,31 @@ void skipFrame(SlngxPresenter* p, const SlngxPresentFrame& f, bool releaseSubmit
     p->promptFrames = 0;
 }
 
+// The same for a frame none of which was submitted, without a wait for the
+// queue, which may be stuck: the release is a submit of its own there, so
+// the GPU signals it after the frames before, and not before it is done
+// with them. Where that submit fails the presenter stops, the frame
+// unreleased (drain's rule).
+void dropFrame(SlngxPresenter* p, const SlngxPresentFrame& f)
+{
+    if (f.released)
+    {
+        VkTimelineSemaphoreSubmitInfo ts{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+        ts.signalSemaphoreValueCount = 1;
+        ts.pSignalSemaphoreValues = &f.releasedValue;
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.pNext = &ts;
+        si.signalSemaphoreCount = 1;
+        si.pSignalSemaphores = &f.released;
+        const VkResult r = vkQueueSubmit(p->queue, 1, &si, VK_NULL_HANDLE);
+        if (r != VK_SUCCESS)
+            stopOnError(p, r, f);
+    }
+    std::lock_guard<std::mutex> l(p->m);
+    p->stats.framesSkipped++;
+    p->promptFrames = 0;
+}
+
 // Under m, once a frame taken is ready: whether the presenter sets the pace,
 // so that slngxPresenterPace makes the next frame wait for it. It does when
 // the frames wait in its queue while their `ready` has come before it takes
@@ -1180,9 +1209,12 @@ void process(SlngxPresenter* p, const SlngxPresentFrame& f)
     if (r != VK_SUCCESS)
     {
         if (r == VK_TIMEOUT)
+        {
             PLOG_WARN("sl-ngx presenter: frame %u not ready after 1 s, released unshown", f.frame);
-        else
-            stopOnError(p, r, f);
+            dropFrame(p, f);
+            return;
+        }
+        stopOnError(p, r, f);
         skipFrame(p, f, false);
         return;
     }
@@ -1225,15 +1257,21 @@ void process(SlngxPresenter* p, const SlngxPresentFrame& f)
         }
     }
     const uint32_t slot = p->nextSlot;
-    p->nextSlot = (p->nextSlot + 1) % kSlots;
     // the slot's last frame must be done before its command buffers and
-    // acquire semaphores are used again
+    // acquire semaphores are used again: until it is, frames are dropped,
+    // each after this wait, and the slot stays the next
     r = vkWaitForFences(p->dev, 1, &p->slots[slot].fence, VK_TRUE, kReadyTimeoutNs);
     if (r == VK_TIMEOUT)
     {
-        PLOG_WARN("sl-ngx presenter: copy of frame %u's slot still running after 1 s", f.frame);
-        r = vkQueueWaitIdle(p->queue);
+        if (!p->slotLate)
+            PLOG_WARN("sl-ngx presenter: an earlier copy still running after 1 s, frame %u and those after it "
+                "released unshown until it ends", f.frame);
+        p->slotLate = true;
+        dropFrame(p, f);
+        return;
     }
+    p->slotLate = false;
+    p->nextSlot = (p->nextSlot + 1) % kSlots;
     if (r != VK_SUCCESS)
     {
         stopOnError(p, r, f);
@@ -1382,6 +1420,28 @@ void teardown(SlngxPresenter* p)
         PLOG_WARN("sl-ngx presenter: presents still outstanding at the end (%d): their semaphores left", presented);
         p->copied.clear();
     }
+    // every Reflex sleep is over (gSleepers), but one may have stopped
+    // waiting before the driver signalled (given up as too long, or the
+    // presenter was ended meanwhile): that signal is waited for before the
+    // swapchain it was asked of goes. Where it does not come, the semaphore
+    // is left, and the swapchain destroyed all the same, as above.
+    bool sleepOver = true;
+    if (p->sleepSem)
+    {
+        uint64_t reached = 0;
+        VkResult r = vkGetSemaphoreCounterValue(p->dev, p->sleepSem, &reached);
+        if (r == VK_SUCCESS && reached < p->sleepValue)
+        {
+            VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+            wi.semaphoreCount = 1;
+            wi.pSemaphores = &p->sleepSem;
+            wi.pValues = &p->sleepValue;
+            r = vkWaitSemaphores(p->dev, &wi, kReadyTimeoutNs);
+        }
+        sleepOver = r == VK_SUCCESS || r == VK_ERROR_DEVICE_LOST;
+        if (!sleepOver)
+            PLOG_WARN("sl-ngx presenter: a Reflex sleep still pending at the end (%d): its semaphore left", r);
+    }
     destroySwapchainParts(p, p->swapchain, p->copied);
     p->swapchain = VK_NULL_HANDLE;
     for (auto& s : p->slots)
@@ -1400,27 +1460,8 @@ void teardown(SlngxPresenter* p)
         vkDestroyQueryPool(p->dev, p->queries, nullptr);
     if (p->pool)
         vkDestroyCommandPool(p->dev, p->pool, nullptr);
-    if (p->sleepSem)
-    {
-        // every Reflex sleep is over (gSleepers), but one may have stopped
-        // waiting before the driver signalled (the presenter was ended
-        // meanwhile): the semaphore is destroyed once that signal came, or
-        // left
-        uint64_t reached = 0;
-        VkResult r = vkGetSemaphoreCounterValue(p->dev, p->sleepSem, &reached);
-        if (r == VK_SUCCESS && reached < p->sleepValue)
-        {
-            VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
-            wi.semaphoreCount = 1;
-            wi.pSemaphores = &p->sleepSem;
-            wi.pValues = &p->sleepValue;
-            r = vkWaitSemaphores(p->dev, &wi, kReadyTimeoutNs);
-        }
-        if (r == VK_SUCCESS || r == VK_ERROR_DEVICE_LOST)
-            vkDestroySemaphore(p->dev, p->sleepSem, nullptr);
-        else
-            PLOG_WARN("sl-ngx presenter: a Reflex sleep still pending at the end (%d): its semaphore left", r);
-    }
+    if (p->sleepSem && sleepOver)
+        vkDestroySemaphore(p->dev, p->sleepSem, nullptr);
     p->queries = VK_NULL_HANDLE;
     p->pool = VK_NULL_HANDLE;
     p->sleepSem = VK_NULL_HANDLE;
@@ -1454,6 +1495,7 @@ sl::Result reflexSleep(const sl::FrameToken&)
     VkDevice dev;
     VkSemaphore sem;
     uint64_t value;
+    auto limit = std::chrono::duration_cast<std::chrono::microseconds>(kSleepLimit);
     SlngxPresenter* self;
     {
         std::lock_guard<std::mutex> l(gp);
@@ -1464,6 +1506,7 @@ sl::Result reflexSleep(const sl::FrameToken&)
             std::lock_guard<std::mutex> r(gReflexLock);
             if (gReflex.mode == sl::ReflexMode::eOff && !gReflex.frameLimitUs)
                 return Result::eOk;
+            limit += std::chrono::microseconds(gReflex.frameLimitUs);
         }
         std::lock_guard<std::mutex> s(p->swapLock);
         if (!p->swapchain)
@@ -1483,10 +1526,14 @@ sl::Result reflexSleep(const sl::FrameToken&)
     wi.semaphoreCount = 1;
     wi.pSemaphores = &sem;
     wi.pValues = &value;
+    std::chrono::nanoseconds waited{0};
+    bool late = false;
     for (;;)
     {
         // a wakeup further off than one wait (a long frame limit) is waited
-        // for: the semaphore and the swapchain stay while a signal is due.
+        // for, up to `limit`: the semaphore and the swapchain stay while a
+        // signal is due, given up here or not (retire checks; so does
+        // teardown, which waits a last second for it).
         // A presenter ended meanwhile (slShutdown, a new device) is not
         // waited on: teardown checks the semaphore before destroying it,
         // and a replaced device's objects are left as they are. Nor is a
@@ -1501,12 +1548,22 @@ sl::Result reflexSleep(const sl::FrameToken&)
         std::lock_guard<std::mutex> m(self->m);
         if (self->lost || self->failed != VK_SUCCESS)
             break;
+        waited += std::chrono::nanoseconds(kSleepTimeoutNs);
+        late = waited >= limit;
+        if (late)
+            break;
     }
     {
         std::lock_guard<std::mutex> l(gp);
         gSleepers--;
     }
     gpCv.notify_all();
+    if (late)
+    {
+        PLOG_ERROR("sl-ngx presenter: the driver did not end a Reflex sleep in %.1f s: given up",
+            std::chrono::duration<double>(limit).count());
+        return Result::eErrorReflexAPI;
+    }
 #endif
     return Result::eOk;
 }

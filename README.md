@@ -64,6 +64,7 @@ tests/smoke /folder/with/the/models fg-abandon  # Frame Generation again on a se
 tests/smoke /folder/with/the/models exposure  # DLSS with its exposure tagged, allocated before the tags
 tests/smoke /folder/with/the/models auto-exposure  # the same with no exposure tagged
 tests/smoke /folder/with/the/models late-exposure  # allocations after the tags, the exposure tagged from Performance on
+tests/smoke /folder/with/the/models late-submit    # a replaced feature kept until the GPU is done with it
 tests/smoke /folder/with/the/models fg-evaluate-fails  # Frame Generation's first evaluate refused
 tests/smoke /folder/with/the/models fg-fails-run       # refused 601 times: two failure lines
 tests/smoke /folder/with/the/models optimal-refused    # a refused size and an answered one by turns
@@ -76,6 +77,8 @@ validation and fails on any error:
 ```bash
 make tests/present-build DLSS_SDK=/path/to/DLSS
 tests/present
+tests/present blocked   # only a window that takes no frames
+tests/present late      # only a Reflex sleep and a copy that do not end in time
 ```
 
 ## What is implemented
@@ -157,7 +160,10 @@ Differences from Streamline:
   of 250 ms the presenter drops the frame it holds for a newer one, and
   `slngxPresenterGetWindow` says so. The application then goes on with one
   frame at a time, each once the one before is released: the window counts
-  as taking frames again only after eight were shown. The calling contract
+  as taking frames again only after eight were shown. A frame whose `ready`
+  is a second late, or whose copy needs a slot the GPU has kept for a second,
+  is dropped too, and released by the GPU after the frames before it: the
+  presenter's thread does not wait for the queue. The calling contract
   (queue families, formats, frame numbers, error codes) is in `present.h`.
 - Reflex and PCL need the presenter: they use `VK_NV_low_latency2` on its
   swapchain, with the present id `2 × frame + 2` (the rendered frame's
@@ -166,7 +172,9 @@ Differences from Streamline:
   becomes the swapchain's minimum frame interval, which the driver applies
   per rendered frame (between Reflex sleeps), not per present:
   `tests/present` measures 100 ms rendered frames with both frames of each
-  presented.
+  presented. A sleep the driver does not end within 5 s and the frame limit
+  returns `eErrorReflexAPI`: the presenter goes on, and the application does
+  best to call it no more, since the next one may wait as long.
 - `slSetVulkanInfo` may be called with an instance and physical device but no
   device. `slGetFeatureRequirements` then also reports the device extensions
   NGX needs on that device, so the application can create its device with
@@ -193,8 +201,15 @@ Differences from Streamline:
   change (a mode or size): it then takes this frame's tags, once its colour
   in is tagged.
 - `slFreeResources` releases the feature at once: the GPU must be done with
-  the viewport's last evaluate. A feature replaced inside `slEvaluateFeature`
-  (a mode or size change) is released four frame tokens later.
+  the viewport's last evaluate and allocation. It releases the ones that
+  feature replaced on the viewport too.
+- A feature replaced inside `slEvaluateFeature` or `slAllocateResources` (a
+  mode or size change) is released by a later `slGetNewFrameToken`, at least
+  four frame tokens on, once the GPU has come to the replacement in the
+  command buffer that made it: an event set there says so, so nothing waits.
+  Submit a viewport's command buffers in the order they were recorded, on
+  one queue. One never submitted leaves the replaced feature in memory until
+  `slFreeResources` or `slShutdown`.
 
 The mapping from Streamline's fields to NGX parameters follows Streamline's
 own MIT DLSS and DLSS-D plugins.
