@@ -119,6 +119,7 @@ struct Viewport
     Shape shape{};
     uint64_t lastUsed = 0;
     bool logNextEvaluate = false;
+    int loggedGuides = 0; // Ray Reconstruction's optional guides the log last named: 1 hit distance, 2 responsivity
     std::map<uint32_t, Frame> frames;
     // frame generation: its own feature beside the upscaler's
     NVSDK_NGX_Handle* fgHandle = nullptr;
@@ -1565,8 +1566,13 @@ SL_NGX_EXPORT Result slEvaluateFeature(sl::Feature feature, const sl::FrameToken
         return Result::eErrorMissingInputParameter;
     }
     const Tag *albedo = nullptr, *specular = nullptr, *normals = nullptr, *roughness = nullptr;
+    // optional: how far the reflected rays went (Ray Reconstruction guide, 4.1.9), and
+    // how far each pixel should follow this frame (3.4.14; read by preset F)
+    const Tag *hitDistance = nullptr, *responsivity = nullptr;
     if (rr)
     {
+        hitDistance = findTag(tags, sl::kBufferTypeSpecularHitDistance);
+        responsivity = findTag(tags, sl::kBufferTypeResponsivityMask);
         albedo = findTag(tags, sl::kBufferTypeAlbedo);
         specular = findTag(tags, sl::kBufferTypeSpecularAlbedo);
         const bool packed = vp.hasDlssd && vp.dlssd.normalRoughnessMode == sl::DLSSDNormalRoughnessMode::ePacked;
@@ -1655,6 +1661,28 @@ SL_NGX_EXPORT Result slEvaluateFeature(sl::Feature feature, const sl::FrameToken
             auto rExt = extentOf(*roughness);
             p.InRoughnessSubrectBase = {rExt.left, rExt.top};
         }
+        NVSDK_NGX_Resource_VK hitDistanceRes{}, responsivityRes{};
+        if (hitDistance)
+        {
+            hitDistanceRes = ngxImage(hitDistance->resource, false);
+            const auto hExt = extentOf(*hitDistance);
+            p.pInSpecularHitDistance = &hitDistanceRes;
+            p.InSpecularHitDistanceSubrectBase = {hExt.left, hExt.top};
+        }
+        if (responsivity)
+        {
+            responsivityRes = ngxImage(responsivity->resource, false);
+            const auto mExt = extentOf(*responsivity);
+            p.pInResponsivityMask = &responsivityRes;
+            p.InResponsivityMaskSubrectBase = {mExt.left, mExt.top};
+        }
+        const int guides = (hitDistance ? 1 : 0) | (responsivity ? 2 : 0);
+        if (vp.loggedGuides != guides)
+        {
+            vp.loggedGuides = guides;
+            LOG_INFO("sl-ngx: Ray Reconstruction's optional guides: hit distance %s, responsivity mask %s",
+                hitDistance ? "tagged" : "none", responsivity ? "tagged" : "none");
+        }
         p.InPreExposure = vp.dlssd.preExposure;
         p.InExposureScale = vp.dlssd.exposureScale;
         p.InIndicatorInvertXAxis = vp.dlssd.indicatorInvertAxisX == sl::Boolean::eTrue;
@@ -1669,6 +1697,8 @@ SL_NGX_EXPORT Result slEvaluateFeature(sl::Feature feature, const sl::FrameToken
         NVSDK_NGX_Parameter_SetVoidPointer(g.params, NVSDK_NGX_Parameter_SpecularAlbedo, nullptr);
         NVSDK_NGX_Parameter_SetVoidPointer(g.params, NVSDK_NGX_Parameter_GBuffer_Normals, nullptr);
         NVSDK_NGX_Parameter_SetVoidPointer(g.params, NVSDK_NGX_Parameter_GBuffer_Roughness, nullptr);
+        NVSDK_NGX_Parameter_SetVoidPointer(g.params, NVSDK_NGX_Parameter_DLSSD_SpecularHitDistance, nullptr);
+        NVSDK_NGX_Parameter_SetVoidPointer(g.params, NVSDK_NGX_Parameter_DLSSD_ResponsivityMask, nullptr);
     }
     else
     {
