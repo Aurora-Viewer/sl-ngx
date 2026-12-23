@@ -234,7 +234,9 @@ typedef enum SlngxWindowWait
     SLNGX_WINDOW_WAIT_PRESENTED = 1, // an earlier present's fence (SLNGX_DEVICE_SWAPCHAIN_MAINTENANCE1)
     SLNGX_WINDOW_WAIT_IMAGE = 2,     // a swapchain image
     SLNGX_WINDOW_WAIT_PRESENT = 3,   // vkQueuePresentKHR to return: not given up for a newer frame
-    SLNGX_WINDOW_WAIT_QUEUE = 4      // the presenter's queue, to release a frame it drops: nor this one
+    SLNGX_WINDOW_WAIT_QUEUE = 4,     // the presenter's queue, to release a frame it drops: nor this one
+    SLNGX_WINDOW_WAIT_SHOWN = 5      // the last frame to be shown, as the application's gate says
+                                     // (slngxPresenterSetGate; its waits of 1 s are in framesDropped alone)
 } SlngxWindowWait;
 
 typedef struct SlngxPresenterWindow
@@ -256,6 +258,43 @@ typedef struct SlngxPresenterWindow
 // VK_ERROR_DEVICE_LOST: the presenter was ended.
 VkResult slngxPresenterGetWindow(SlngxPresenter* presenter, SlngxPresenterWindow* window);
 
+// The gate. On Wayland, where the compositor has no wp_fifo_manager_v1, a
+// FIFO vkQueuePresentKHR waits in the driver until the compositor has shown
+// the present before it, which it does not for a hidden window: with no
+// limit. Vulkan lets nothing else use the swapchain meanwhile, so
+// slReflexSleep, slPCLSetMarker, slReflexSetOptions, slReflexGetState,
+// slngxPresenterGetStats, slngxPresenterPause and slngxPresenterDestroy wait
+// too. An application that can tell when the window showed a present (a
+// wl_surface.frame callback of its own, asked for right before it) says so
+// through a gate: the presenter then waits for that before it takes a
+// swapchain image, as it waits for the window otherwise (above: `blocked`,
+// the frame dropped for a newer one, for a pause or the end, or after 1 s),
+// and never enters a present that would block. Without one nothing changes.
+#define SLNGX_GATE_VERSION 1
+
+typedef struct SlngxPresentGate
+{
+    uint32_t version;           // SLNGX_GATE_VERSION
+    void* user;                 // handed to both functions
+    // Whether the last present told of was shown, waiting at most
+    // `timeoutNs` for it. Not 0: shown, or nothing can tell.
+    uint32_t (*shown)(void* user, uint64_t timeoutNs);
+    // A present follows at once: the generated frame's or the rendered one's.
+    void (*present)(void* user);
+} SlngxPresentGate;
+
+// Sets the presenter's gate; null: none. Both functions are called on the
+// presenter's thread, one at a time. They call no function of sl-ngx, and
+// take no lock that a thread holds while it calls one of the presenter's.
+// The gate before is not called again once this returns, nor any after
+// slngxPresenterDestroy. A swapchain made again keeps the gate, and the
+// present it waits for. A present made before the gate was set is not waited
+// for: set it before the first frame. From any thread, but not during
+// slngxPresenterDestroy. VK_ERROR_INITIALIZATION_FAILED: a null presenter
+// or function, or another version. VK_ERROR_DEVICE_LOST: the presenter was
+// ended.
+VkResult slngxPresenterSetGate(SlngxPresenter* presenter, const SlngxPresentGate* gate);
+
 typedef VkResult (*PFN_slngxPresenterCreate)(const SlngxPresenterDesc*, SlngxPresenter**);
 typedef VkResult (*PFN_slngxPresent)(SlngxPresenter*, const SlngxPresentFrame*, uint64_t);
 typedef void (*PFN_slngxPresenterResize)(SlngxPresenter*, uint32_t, uint32_t);
@@ -266,6 +305,7 @@ typedef VkResult (*PFN_slngxPresenterGetStats)(SlngxPresenter*, SlngxPresenterSt
 typedef VkResult (*PFN_slngxPresenterPace)(SlngxPresenter*, uint32_t, uint64_t);
 typedef VkResult (*PFN_slngxPresenterGetPace)(SlngxPresenter*, SlngxPresenterPaceStats*);
 typedef VkResult (*PFN_slngxPresenterGetWindow)(SlngxPresenter*, SlngxPresenterWindow*);
+typedef VkResult (*PFN_slngxPresenterSetGate)(SlngxPresenter*, const SlngxPresentGate*);
 
 #ifdef __cplusplus
 }

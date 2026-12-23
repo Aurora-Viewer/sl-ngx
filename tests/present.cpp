@@ -7,10 +7,12 @@
 //   tests/present [frames]
 //   tests/present swap
 //   tests/present blocked
+//   tests/present hidden
 //   tests/present late
 // Runs: Reflex off; a window that takes no frames, then takes them again
 // (the acquire answers VK_NOT_READY from this test's own
-// vkAcquireNextImageKHR; "blocked" runs only this); a Reflex sleep the
+// vkAcquireNextImageKHR; "blocked" runs only this); a window whose presents
+// are not shown, by a gate of this test's ("hidden" runs only this); a Reflex sleep the
 // driver does not end, a copy still on the GPU after 1 s (this test's own
 // vkWaitSemaphores and vkWaitForFences) and a frame never ready ("late" runs
 // only these); the viewer's configuration (VK_NV_low_latency2 alone,
@@ -86,6 +88,7 @@ int failures = 0;
 std::atomic<int> images{-1};
 // the presents answered as out of date, though made (vkQueuePresentKHR below)
 std::atomic<int> rejects{0};
+std::atomic<int> presentCalls{0}; // the calls of vkQueuePresentKHR
 // this thread is in slReflexSleep, and until when the driver leaves it there
 // (vkWaitSemaphores below)
 thread_local bool sleeping = false;
@@ -583,6 +586,174 @@ void blockedWindow(const Gpu& g, VkSurfaceKHR surface, Run& run)
     check(ended < 300 && value(g, run.released) == run.n, "blocked: the end does not wait for the window");
 }
 
+// The gate of a window the test hides: a present is shown while it is not.
+struct FakeGate
+{
+    std::atomic<bool> hidden{false};
+    std::atomic<bool> waits{true}; // false: "not shown" is answered at once
+    std::atomic<int> asked{0}, told{0};
+
+    static uint32_t shown(void* user, uint64_t timeoutNs)
+    {
+        auto* g = (FakeGate*)user;
+        g->asked++;
+        if (g->hidden && g->waits)
+            std::this_thread::sleep_for(std::chrono::nanoseconds(timeoutNs));
+        return g->hidden ? 0 : 1;
+    }
+    static void present(void* user) { ((FakeGate*)user)->told++; }
+};
+
+// A window whose presents are not shown, where the next present would block
+// in the driver: none is made, and nothing on the application's thread waits.
+void hiddenWindow(const Gpu& g, VkSurfaceKHR surface, Run& run)
+{
+    auto getWindow = (PFN_slngxPresenterGetWindow)dlsym(RTLD_DEFAULT, "slngxPresenterGetWindow");
+    auto setGate = (PFN_slngxPresenterSetGate)dlsym(RTLD_DEFAULT, "slngxPresenterSetGate");
+    check(getWindow && setGate, "hidden: slngxPresenterSetGate is there");
+    if (!getWindow || !setGate)
+        return;
+    SlngxPresenter* p = makePresenter(g, surface, g.presenterBits);
+    FakeGate fake;
+    const SlngxPresentGate gate{SLNGX_GATE_VERSION, &fake, FakeGate::shown, FakeGate::present};
+    const auto ms = [](int n) { std::this_thread::sleep_for(std::chrono::milliseconds(n)); };
+    const auto window = [&] {
+        SlngxPresenterWindow w{SLNGX_WINDOW_VERSION};
+        VK(getWindow(p, &w));
+        return w;
+    };
+    // a frame is released by the GPU, perhaps before its present is made: once
+    // it is released, a pause returns with the presenter done with it
+    const auto settle = [&] {
+        waitValue(g, run.released, run.n);
+        VK(slngxPresenterPause(p));
+        slngxPresenterResume(p);
+    };
+    // frames one by one, each presented before the next
+    const auto prompt = [&](int n) {
+        for (int i = 0; i < n; i++)
+        {
+            run.frame(p, true);
+            waitValue(g, run.released, run.n);
+        }
+        settle();
+    };
+    {
+        SlngxPresentGate bad = gate;
+        bad.version++;
+        const bool version = setGate(p, &bad) == VK_ERROR_INITIALIZATION_FAILED;
+        bad = gate;
+        bad.shown = nullptr;
+        check(version && setGate(p, &bad) == VK_ERROR_INITIALIZATION_FAILED &&
+                setGate(nullptr, &gate) == VK_ERROR_INITIALIZATION_FAILED,
+            "hidden: a gate of another version or without a function is refused");
+    }
+
+    VK(setGate(p, &gate));
+    int calls = presentCalls;
+    prompt(30);
+    auto w = window();
+    check(fake.told == presentCalls - calls && fake.told == 60 && fake.asked >= 59,
+        "hidden: the gate is told of every present, and asked before the next");
+    check(!w.blocked && !w.framesDropped, "hidden: a window that shows its frames is not blocked");
+
+    // hidden: no present, and frames go on
+    fake.hidden = true;
+    calls = presentCalls;
+    double longest = 0;
+    for (int i = 0; i < 20; i++)
+    {
+        const auto t = std::chrono::steady_clock::now();
+        run.frame(p, true);
+        longest = std::max(longest, msSince(t));
+    }
+    // (between two frames it waits for nothing, or drops the older one)
+    for (int i = 0; (w = window()).waitingFor != SLNGX_WINDOW_WAIT_SHOWN && i < 100; i++)
+        ms(1);
+    std::printf("  hidden: the longest of 20 frames %.1f ms, waiting for %u, %llu dropped, %d presents\n", longest,
+        w.waitingFor, (unsigned long long)w.framesDropped, presentCalls - calls);
+    check(presentCalls == calls, "hidden: no present is made while the last is not shown");
+    check(longest < 350 && w.blocked == 1 && w.waitingFor == SLNGX_WINDOW_WAIT_SHOWN && w.framesDropped > 10,
+        "hidden: the window is reported, the old frames dropped");
+    {
+        const auto t = std::chrono::steady_clock::now();
+        const auto st = stats(p);
+        sl::ReflexState rs{};
+        SL(run.api.getState(rs));
+        check(msSince(t) < 50 && st.lastError == VK_SUCCESS, "hidden: the stats and Reflex's state do not wait for the window");
+    }
+    auto t = std::chrono::steady_clock::now();
+    waitValue(g, run.released, run.n);
+    check(msSince(t) < 1500, "hidden: a frame with none after it is released after a second");
+
+    // a swapchain made again keeps the wait
+    slngxPresenterResize(p, W, H - 16);
+    t = std::chrono::steady_clock::now();
+    run.frame(p, true);
+    waitValue(g, run.released, run.n);
+    check(msSince(t) < 2000 && presentCalls == calls, "hidden: nor after a resize, whose frame is released");
+    slngxPresenterResize(p, W, H);
+
+    // a gate that answers without waiting does not make the thread spin
+    fake.waits = false;
+    const int asked = fake.asked;
+    run.frame(p, true);
+    waitValue(g, run.released, run.n);
+    std::printf("  hidden: a gate that does not wait was asked %d times in a second\n", fake.asked - asked);
+    check(fake.asked - asked < 1200, "hidden: a gate that does not wait is asked once a millisecond at most");
+    fake.waits = true;
+
+    run.frame(p, true);
+    ms(130);
+    t = std::chrono::steady_clock::now();
+    VK(slngxPresenterPause(p));
+    check(msSince(t) < 100 && value(g, run.released) == run.n, "hidden: a pause does not wait for the window");
+    slngxPresenterResume(p);
+
+    // shown again: the next frame is presented at once
+    fake.hidden = false;
+    t = std::chrono::steady_clock::now();
+    run.frame(p, true);
+    waitValue(g, run.released, run.n);
+    settle();
+    std::printf("  hidden: shown again, the next frame was presented after %.1f ms\n", msSince(t));
+    check(msSince(t) < 100 && presentCalls >= calls + 1, "hidden: shown again, the next frame is presented at once");
+    prompt(12);
+    w = window();
+    check(!w.blocked && stats(p).lastError == VK_SUCCESS, "hidden: the window takes frames again");
+
+    // a present that failed shows nothing: the next does not wait for it
+    run.frame(p, false);
+    settle();
+    rejects = 1;
+    run.frame(p, false);
+    settle();
+    fake.hidden = true;
+    calls = presentCalls;
+    run.frame(p, false);
+    settle();
+    check(!rejects && presentCalls == calls + 1, "hidden: a present that failed is not waited for");
+
+    // no gate: as without one
+    VK(setGate(p, nullptr));
+    const int told = fake.told, before = fake.asked;
+    calls = presentCalls;
+    prompt(5);
+    check(presentCalls == calls + 10 && fake.told == told && fake.asked == before, "hidden: a gate taken back is not called");
+
+    // the end
+    VK(setGate(p, &gate));
+    fake.hidden = false;
+    prompt(2);
+    fake.hidden = true;
+    run.frame(p, true);
+    ms(130);
+    t = std::chrono::steady_clock::now();
+    slngxPresenterDestroy(p);
+    std::printf("  hidden: the end took %.1f ms\n", msSince(t));
+    check(msSince(t) < 300 && value(g, run.released) == run.n, "hidden: the end does not wait for the window");
+}
+
 // A Reflex sleep the driver does not end: given up with an error after 5 s,
 // and the presenter goes on. (Ended here after 8 s, so that a library that
 // waits for good fails the check instead of hanging the test.)
@@ -679,6 +850,7 @@ extern "C" __attribute__((visibility("default"))) VkResult vkAcquireNextImageKHR
 extern "C" __attribute__((visibility("default"))) VkResult vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info)
 {
     static const auto next = (PFN_vkQueuePresentKHR)dlsym(RTLD_NEXT, "vkQueuePresentKHR");
+    presentCalls++;
     const VkResult r = next(queue, info);
     if (r != VK_SUCCESS || rejects <= 0)
         return r;
@@ -718,8 +890,9 @@ int main(int argc, char** argv)
 {
     const bool swapMode = argc > 1 && !std::strcmp(argv[1], "swap");
     const bool blockedMode = argc > 1 && !std::strcmp(argv[1], "blocked");
+    const bool hiddenMode = argc > 1 && !std::strcmp(argv[1], "hidden");
     const bool lateMode = argc > 1 && !std::strcmp(argv[1], "late");
-    const int frames = argc > 1 && !swapMode && !blockedMode && !lateMode ? std::atoi(argv[1]) : 240;
+    const int frames = argc > 1 && !swapMode && !blockedMode && !hiddenMode && !lateMode ? std::atoi(argv[1]) : 240;
     if (!SDL_Init(SDL_INIT_VIDEO))
     {
         std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
@@ -1018,14 +1191,16 @@ int main(int argc, char** argv)
     o.mode = sl::ReflexMode::eLowLatency;
     SL(api.setOptions(o));
 
-    if (!lateMode)
+    if (!lateMode && !hiddenMode)
         blockedWindow(g, surface, run);
-    if (!blockedMode)
+    if (!lateMode && !blockedMode)
+        hiddenWindow(g, surface, run);
+    if (!blockedMode && !hiddenMode)
     {
         lateSleep(g, surface, run);
         lateCopy(g, surface, run);
     }
-    if (blockedMode || lateMode)
+    if (blockedMode || hiddenMode || lateMode)
     {
         std::printf("%d failure(s), %d validation error(s)\n", failures, (int)validationErrors);
         SL(slShutdown());

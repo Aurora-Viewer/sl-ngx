@@ -112,6 +112,8 @@ int main()
     FC(SlngxPresenterWindow, waitingFor); FC(SlngxPresenterWindow, waitMs); FC(SlngxPresenterWindow, blocks);
     FC(SlngxPresenterWindow, framesDropped); FC(SlngxPresenterWindow, imageTimeouts);
     FC(SlngxPresenterWindow, presentedTimeouts);
+    SC(SlngxPresentGate); FC(SlngxPresentGate, version); FC(SlngxPresentGate, user); FC(SlngxPresentGate, shown);
+    FC(SlngxPresentGate, present);
     std::printf("kSDKVersion %#llx\n", (unsigned long long)sl::kSDKVersion);
     ID(Preferences); ID(VulkanInfo); ID(FeatureRequirements); ID(Resource); ID(ResourceTag); ID(Constants);
     ID(DLSSOptions); ID(DLSSOptimalSettings); ID(DLSSState); ID(DLSSDOptions); ID(DLSSDOptimalSettings);
