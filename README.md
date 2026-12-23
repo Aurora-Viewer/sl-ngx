@@ -64,6 +64,7 @@ tests/smoke /folder/with/the/models fg-abandon  # Frame Generation again on a se
 tests/smoke /folder/with/the/models exposure  # DLSS with its exposure tagged, allocated before the tags
 tests/smoke /folder/with/the/models auto-exposure  # the same with no exposure tagged
 tests/smoke /folder/with/the/models late-exposure  # allocations after the tags, the exposure tagged from Performance on
+tests/smoke /folder/with/the/models late-submit    # a replaced feature kept until the GPU is done with it
 tests/smoke /folder/with/the/models fg-evaluate-fails  # Frame Generation's first evaluate refused
 tests/smoke /folder/with/the/models fg-fails-run       # refused 601 times: two failure lines
 tests/smoke /folder/with/the/models optimal-refused    # a refused size and an answered one by turns
@@ -193,8 +194,15 @@ Differences from Streamline:
   change (a mode or size): it then takes this frame's tags, once its colour
   in is tagged.
 - `slFreeResources` releases the feature at once: the GPU must be done with
-  the viewport's last evaluate. A feature replaced inside `slEvaluateFeature`
-  (a mode or size change) is released four frame tokens later.
+  the viewport's last evaluate and allocation. It releases the ones that
+  feature replaced on the viewport too.
+- A feature replaced inside `slEvaluateFeature` or `slAllocateResources` (a
+  mode or size change) is released by a later `slGetNewFrameToken`, at least
+  four frame tokens on, once the GPU has come to the replacement in the
+  command buffer that made it: an event set there says so, so nothing waits.
+  Submit a viewport's command buffers in the order they were recorded, on
+  one queue. One never submitted leaves the replaced feature in memory until
+  `slFreeResources` or `slShutdown`.
 
 The mapping from Streamline's fields to NGX parameters follows Streamline's
 own MIT DLSS and DLSS-D plugins.

@@ -2,7 +2,7 @@
 // only, on a real NVIDIA Vulkan device. Upscales a flat colour and checks
 // the output took it on.
 //
-//   tests/smoke <model folder> [rr|rr-guides|both|abandon|fg|fg-abandon|fg-evaluate-fails|fg-fails-run|optimal-refused|exposure|auto-exposure|late-exposure]
+//   tests/smoke <model folder> [rr|rr-guides|both|abandon|fg|fg-abandon|fg-evaluate-fails|fg-fails-run|optimal-refused|exposure|auto-exposure|late-exposure|late-submit]
 // "rr-guides" runs Ray Reconstruction with its two optional guides tagged,
 // the reflections' hit distance and the responsivity mask, each for the first
 // half of the run: the log must name both while they are tagged, neither once
@@ -30,7 +30,9 @@
 // and no more. "late-exposure" allocates after the tags at every frame,
 // with no exposure tagged until Performance, which tags one: the allocation
 // that makes the Performance feature takes that tag, two features and no
-// more.
+// more. "late-submit" holds back the command buffer that replaces the
+// Quality feature while ten frame tokens are taken: the feature must be kept
+// all that time, and be released at the first token after the GPU ran it.
 // Exit 0: every run wrote the input colour. Exit 2: not supported here.
 #include <vulkan/vulkan.h>
 
@@ -170,12 +172,15 @@ static int optimalFailLines; // "no optimal settings" or "no render size" lines
 static int optimalAgain;     // "the optimal settings query works again" lines
 static int guidesOn;         // "optional guides" lines that name both as tagged
 static int guidesOff;        // "optional guides" lines that name neither
+static int replacedReleased; // "a replaced feature released" lines
 
 static void logMessage(sl::LogType type, const char* msg)
 {
     std::fprintf(stderr, "[sl %d] %s\n", (int)type, msg);
     if (std::strstr(msg, " feature made, "))
         upscalerMade++;
+    if (std::strstr(msg, "sl-ngx: a replaced feature released"))
+        replacedReleased++;
     if (std::strstr(msg, "optional guides: hit distance tagged, responsivity mask tagged"))
         guidesOn++;
     if (std::strstr(msg, "optional guides: hit distance none, responsivity mask none"))
@@ -430,7 +435,7 @@ int main(int argc, char** argv)
 {
     if (argc < 2)
     {
-        std::fprintf(stderr, "usage: %s <model folder> [rr|rr-guides|both|abandon|fg|fg-abandon|fg-evaluate-fails|fg-fails-run|optimal-refused|exposure|auto-exposure|late-exposure]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <model folder> [rr|rr-guides|both|abandon|fg|fg-abandon|fg-evaluate-fails|fg-fails-run|optimal-refused|exposure|auto-exposure|late-exposure|late-submit]\n", argv[0]);
         return 1;
     }
     std::vector<sl::Feature> features = {sl::kFeatureDLSS};
@@ -450,6 +455,7 @@ int main(int argc, char** argv)
     const bool autoExposure = argc > 2 && std::strcmp(argv[2], "auto-exposure") == 0;
     const bool allocateFirst = exposure || autoExposure;
     const bool lateExposure = argc > 2 && std::strcmp(argv[2], "late-exposure") == 0;
+    const bool lateSubmit = argc > 2 && std::strcmp(argv[2], "late-submit") == 0;
     const bool abandon = argc > 2 && std::strcmp(argv[2], "abandon") == 0;
     if (abandon)
         features = {sl::kFeatureDLSS, sl::kFeatureDLSS};
@@ -872,6 +878,12 @@ int main(int argc, char** argv)
         }
         sl::FrameToken* token = nullptr;
         SL(slGetNewFrameToken(token, nullptr));
+        if (lateSubmit && frame == 5)
+        {
+            std::printf("released once the GPU was done: %d (want 1)\n", replacedReleased);
+            if (replacedReleased != 1)
+                bad++;
+        }
         c.reset = frame == 0 ? sl::Boolean::eTrue : sl::Boolean::eFalse;
         SL(slSetConstants(c, *token, viewport));
         VK(vkBeginCommandBuffer(cmd, &begin));
@@ -892,6 +904,14 @@ int main(int argc, char** argv)
             SL(slAllocateResources((sl::CommandBuffer*)cmd, feature, viewport));
         const sl::BaseStructure* inputs[] = {&viewport};
         SL(slEvaluateFeature(feature, *token, inputs, 1, (sl::CommandBuffer*)cmd));
+        if (lateSubmit && frame == 4)
+        {
+            for (int i = 0; i < 10; i++)
+                SL(slGetNewFrameToken(token, nullptr));
+            std::printf("released before the submit: %d (want 0)\n", replacedReleased);
+            if (replacedReleased != 0)
+                bad++;
+        }
         submit();
     }
 
@@ -950,6 +970,6 @@ int main(int argc, char** argv)
         SL(slFreeResources(feature, viewport));
     }
     SL(slShutdown());
-    std::printf(bad ? "FAIL: output did not take the input colour, or a feature was made again\n" : "PASS\n");
+    std::printf(bad ? "FAIL: output did not take the input colour, a feature was made again, or released at the wrong time\n" : "PASS\n");
     return bad ? 1 : 0;
 }
