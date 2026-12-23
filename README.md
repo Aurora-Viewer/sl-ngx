@@ -167,7 +167,9 @@ Differences from Streamline:
   becomes the swapchain's minimum frame interval, which the driver applies
   per rendered frame (between Reflex sleeps), not per present:
   `tests/present` measures 100 ms rendered frames with both frames of each
-  presented.
+  presented. A sleep the driver does not end within 5 s and the frame limit
+  returns `eErrorReflexAPI`: the presenter goes on, and the application does
+  best to call it no more, since the next one may wait as long.
 - `slSetVulkanInfo` may be called with an instance and physical device but no
   device. `slGetFeatureRequirements` then also reports the device extensions
   NGX needs on that device, so the application can create its device with
