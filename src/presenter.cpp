@@ -79,7 +79,10 @@ constexpr auto kBlockedAfter = std::chrono::milliseconds(250);
 // then, and by a new swapchain, which takes the first few.
 constexpr auto kPrompt = std::chrono::milliseconds(100);
 constexpr uint32_t kUnblockedFrames = 8;
-constexpr uint32_t kWaits = 5; // SlngxWindowWait's values
+constexpr uint32_t kWaits = 6; // SlngxWindowWait's values
+// How long the gate is asked to wait at a time (slngxPresenterSetGate):
+// between two of them the wait can be given up.
+constexpr auto kGateStep = std::chrono::milliseconds(1);
 constexpr uint32_t kTimingQueue = 64;
 using Clock = std::chrono::steady_clock;
 
@@ -201,6 +204,14 @@ struct SlngxPresenter
     uint64_t blocks = 0, windowDropped = 0, windowTimeouts[kWaits]{};
     uint64_t droppedBefore = 0, timeoutsBefore = 0; // as it blocked
     double longestMs[kWaits]{};
+
+    // the application's word on what the window shows (slngxPresenterSetGate),
+    // and whether the last present is one it was told of: set by the
+    // application, called by the presenter's thread, both under gateLock,
+    // under which no other lock is taken
+    std::mutex gateLock;
+    SlngxPresentGate gate{};
+    bool gateArmed = false;
     // being destroyed: a pace under way returns
     bool ending = false;
 
@@ -653,6 +664,7 @@ const char* waitName(uint32_t wait)
     case SLNGX_WINDOW_WAIT_IMAGE: return "a window image";
     case SLNGX_WINDOW_WAIT_PRESENT: return "a present to return";
     case SLNGX_WINDOW_WAIT_QUEUE: return "its queue, to release a frame";
+    case SLNGX_WINDOW_WAIT_SHOWN: return "its last frame to be shown";
     default: return "nothing";
     }
 }
@@ -668,7 +680,8 @@ void waitStart(SlngxPresenter* p, uint32_t wait)
 // Under m: the frames given up after kReadyTimeoutNs.
 uint64_t windowTimeouts(const SlngxPresenter* p)
 {
-    return p->windowTimeouts[SLNGX_WINDOW_WAIT_IMAGE] + p->windowTimeouts[SLNGX_WINDOW_WAIT_PRESENTED];
+    return p->windowTimeouts[SLNGX_WINDOW_WAIT_IMAGE] + p->windowTimeouts[SLNGX_WINDOW_WAIT_PRESENTED] +
+        p->windowTimeouts[SLNGX_WINDOW_WAIT_SHOWN];
 }
 
 // Under m: the wait under way has lasted kBlockedAfter or more. Whether the
@@ -759,9 +772,9 @@ void framePresented(SlngxPresenter* p)
     std::copy(std::begin(p->longestMs), std::end(p->longestMs), longest);
     l.unlock();
     PLOG_INFO("sl-ngx presenter: the window takes frames again after %.1f s, %llu dropped, %llu of them after 1 s; longest waits: image %.0f ms, "
-              "earlier present %.0f ms, present call %.0f ms, queue %.0f ms",
+              "earlier present %.0f ms, present call %.0f ms, queue %.0f ms, last frame shown %.0f ms",
         seconds, (unsigned long long)dropped, (unsigned long long)late, longest[SLNGX_WINDOW_WAIT_IMAGE], longest[SLNGX_WINDOW_WAIT_PRESENTED],
-        longest[SLNGX_WINDOW_WAIT_PRESENT], longest[SLNGX_WINDOW_WAIT_QUEUE]);
+        longest[SLNGX_WINDOW_WAIT_PRESENT], longest[SLNGX_WINDOW_WAIT_QUEUE], longest[SLNGX_WINDOW_WAIT_SHOWN]);
 }
 
 // vkAcquireNextImageKHR and vkQueuePresentKHR take the swapchain for
@@ -801,6 +814,60 @@ VkResult waitPresentFence(SlngxPresenter* p, VkFence fence)
     while (r == VK_TIMEOUT && waitOn(p));
     waitEnd(p);
     return r;
+}
+
+// Whether the gate says the last present was shown, asked for kGateStep at
+// most. True with no gate, or no present it was told of.
+bool gateShown(SlngxPresenter* p)
+{
+    const auto from = Clock::now();
+    {
+        std::lock_guard<std::mutex> l(p->gateLock);
+        if (!p->gateArmed)
+            return true;
+        if (p->gate.shown(p->gate.user, (uint64_t)std::chrono::nanoseconds(kGateStep).count()))
+        {
+            p->gateArmed = false;
+            return true;
+        }
+    }
+    // (a gate that answers without waiting must not make the thread spin)
+    std::this_thread::sleep_until(from + kGateStep);
+    return false;
+}
+
+// Waits for the window to show the last present, where the application says
+// when (slngxPresenterSetGate), so that the next vkQueuePresentKHR does not
+// block on it with swapLock held. VK_TIMEOUT: the wait was given up (waitOn).
+VkResult waitShown(SlngxPresenter* p)
+{
+    {
+        std::lock_guard<std::mutex> l(p->gateLock);
+        if (!p->gateArmed)
+            return VK_SUCCESS;
+    }
+    waitStart(p, SLNGX_WINDOW_WAIT_SHOWN);
+    bool shown;
+    while (!(shown = gateShown(p)) && waitOn(p))
+        ;
+    waitEnd(p);
+    return shown ? VK_SUCCESS : VK_TIMEOUT;
+}
+
+// The gate is told of a present: right before it, and of its failure
+// (nothing will be shown for it, so the next one does not wait for that).
+void gatePresent(SlngxPresenter* p)
+{
+    std::lock_guard<std::mutex> l(p->gateLock);
+    p->gateArmed = p->gate.present != nullptr;
+    if (p->gateArmed)
+        p->gate.present(p->gate.user);
+}
+
+void gateFailed(SlngxPresenter* p)
+{
+    std::lock_guard<std::mutex> l(p->gateLock);
+    p->gateArmed = false;
 }
 
 // A suboptimal swapchain is remade where the surface changed size, or once
@@ -848,6 +915,9 @@ VkResult presentOne(SlngxPresenter* p, uint32_t slot, int h, const SlngxPresentI
     uint64_t markerId, const SlngxPresentFrame* last, bool& releaseSubmitted)
 {
     Slot& s = p->slots[slot];
+    // the frame before shown, before anything of this one is touched
+    if (VkResult w = waitShown(p); w != VK_SUCCESS)
+        return w;
     if (s.presentPending[h])
     {
         // this half's present fence, before anything is acquired: a late
@@ -1010,12 +1080,14 @@ VkResult presentOne(SlngxPresenter* p, uint32_t slot, int h, const SlngxPresentI
     pi.swapchainCount = 1;
     pi.pSwapchains = &p->swapchain;
     pi.pImageIndices = &index;
+    gatePresent(p);
     waitStart(p, SLNGX_WINDOW_WAIT_PRESENT);
     {
         // A FIFO present can block until a display slot frees, and holds
         // swapLock meanwhile: Reflex calls on the application's thread wait
         // that long. The swapchain is externally synchronised; a second
-        // lock order between the two threads would cost more.
+        // lock order between the two threads would cost more. Without a
+        // gate (waitShown) that can be as long as the window is hidden.
         std::lock_guard<std::mutex> l(p->swapLock);
 #if SLNGX_HAVE_LL2
         marker(p, VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_START_NV, markerId);
@@ -1035,6 +1107,8 @@ VkResult presentOne(SlngxPresenter* p, uint32_t slot, int h, const SlngxPresentI
         (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR || r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR ||
             r == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT);
     bool shown = r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
+    if (!shown)
+        gateFailed(p);
     if (r == VK_SUBOPTIMAL_KHR)
     {
         onSuboptimal(p);
@@ -2060,6 +2134,20 @@ SL_NGX_EXPORT VkResult slngxPresenterGetWindow(SlngxPresenter* p, SlngxPresenter
     out->framesDropped = p->windowDropped;
     out->imageTimeouts = p->windowTimeouts[SLNGX_WINDOW_WAIT_IMAGE];
     out->presentedTimeouts = p->windowTimeouts[SLNGX_WINDOW_WAIT_PRESENTED];
+    return VK_SUCCESS;
+}
+
+SL_NGX_EXPORT VkResult slngxPresenterSetGate(SlngxPresenter* p, const SlngxPresentGate* gate)
+{
+    if (!p || (gate && (gate->version != SLNGX_GATE_VERSION || !gate->shown || !gate->present)))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (!live(p))
+        return VK_ERROR_DEVICE_LOST;
+    // (the lock is the presenter's thread's for a call of the gate at most:
+    // once it is had, the gate before is not called again)
+    std::lock_guard<std::mutex> l(p->gateLock);
+    p->gate = gate ? *gate : SlngxPresentGate{};
+    p->gateArmed = false;
     return VK_SUCCESS;
 }
 

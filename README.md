@@ -78,6 +78,7 @@ validation and fails on any error:
 make tests/present-build DLSS_SDK=/path/to/DLSS
 tests/present
 tests/present blocked   # only a window that takes no frames
+tests/present hidden    # only a window whose presents are not shown
 tests/present late      # only a Reflex sleep and a copy that do not end in time
 ```
 
@@ -160,7 +161,12 @@ Differences from Streamline:
   of 250 ms the presenter drops the frame it holds for a newer one, and
   `slngxPresenterGetWindow` says so. The application then goes on with one
   frame at a time, each once the one before is released: the window counts
-  as taking frames again only after eight were shown. A frame whose `ready`
+  as taking frames again only after eight were shown. On Wayland without
+  `wp_fifo_manager_v1` the driver's present itself waits for a hidden window,
+  with no limit, and Reflex's calls, a pause and the end behind it: an
+  application that can tell when the window showed a present hands the
+  presenter a gate (`slngxPresenterSetGate`), which it asks before each
+  present, and it then never enters one that would block. A frame whose `ready`
   is a second late, or whose copy needs a slot the GPU has kept for a second,
   is dropped too, and released by the GPU after the frames before it: the
   presenter's thread does not wait for the queue. The calling contract
