@@ -274,6 +274,7 @@ struct Run
     bool pace = false;          // slngxPresenterPace before the frame's "input"
     double handedMs = 0;        // the time spent in slngxPresent, summed
     double pacedMs = 0;         // the time spent in slngxPresenterPace, summed
+    uint32_t several = 0;       // > 0: this many generated frames, the one image for each (slngxPresentMulti)
     uint32_t workMs = 0;        // the frame's "work" before its images are cleared
 
     VkResult frame(SlngxPresenter* p, bool generated, VkSemaphore readyOverride = VK_NULL_HANDLE,
@@ -337,7 +338,15 @@ struct Run
         f.released = released;
         f.releasedValue = n;
         const auto t = std::chrono::steady_clock::now();
-        VkResult r = slngxPresent(p, &f, timeoutNs);
+        std::vector<SlngxPresentImage> images(generated ? several : 0, f.generated);
+        SlngxPresentFrames fs{SLNGX_MULTI_VERSION};
+        fs.frame = f.frame;
+        fs.generatedCount = (uint32_t)images.size();
+        fs.generated = images.data();
+        fs.real = f.real;
+        fs.ready = f.ready, fs.readyValue = f.readyValue;
+        fs.released = f.released, fs.releasedValue = f.releasedValue;
+        VkResult r = images.empty() ? slngxPresent(p, &f, timeoutNs) : slngxPresentMulti(p, &fs, timeoutNs);
         handedMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
         SL(api.marker(sl::PCLMarker::ePresentEnd, *token));
         if (r != VK_SUCCESS)
@@ -1302,6 +1311,14 @@ int main(int argc, char** argv)
         f.real.width = W;
         f.real.layout = VK_IMAGE_LAYOUT_UNDEFINED;
         check(slngxPresent(p, &f, 0) == VK_ERROR_INITIALIZATION_FAILED, "a frame in an undefined layout is refused");
+        f.real.layout = kHeld;
+        const std::vector<SlngxPresentImage> many(SLNGX_MULTI_MAX + 1, f.real);
+        SlngxPresentFrames fs{SLNGX_MULTI_VERSION};
+        fs.generatedCount = (uint32_t)many.size();
+        fs.generated = many.data();
+        fs.real = f.real;
+        fs.ready = f.ready;
+        check(slngxPresentMulti(p, &fs, 0) == VK_ERROR_INITIALIZATION_FAILED, "more generated frames than SLNGX_MULTI_MAX are refused");
     }
 
     // 1. generated and real
@@ -1321,6 +1338,23 @@ int main(int argc, char** argv)
     slngxPresenterResume(p);
     print("real alone", s2);
     check(s2.generatedPresented == s1.generatedPresented, "a frame without a generated image presents once");
+    // 2a. two to five generated frames for a rendered one, then one again
+    for (uint32_t count = 2; count <= SLNGX_MULTI_MAX + 1; count++)
+    {
+        const uint32_t each = count > SLNGX_MULTI_MAX ? 1 : count;
+        run.several = each;
+        for (int i = 0; i < 30; i++)
+            run.frame(p, true);
+        run.several = 0;
+        VK(slngxPresenterPause(p));
+        const auto s = stats(p);
+        slngxPresenterResume(p);
+        print(("generated: " + std::to_string(each)).c_str(), s);
+        const uint64_t real = s.realPresented - s2.realPresented;
+        check(s.generatedPresented - s2.generatedPresented == each * real && real + s.framesSkipped - s2.framesSkipped == 30,
+            "several generated: all of them presented with every frame");
+        s2 = s;
+    }
     // 2b. the pace: frames faster than the presenter wait in slngxPresent
     // and its queue; paced, they start once the frame before is taken and
     // are taken without waiting, at the same rate; a slow application is
