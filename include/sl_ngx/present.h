@@ -325,12 +325,13 @@ VkResult slngxGetMultiFrame(SlngxMultiFrame* out);
 // kFeatureDLSS_G makes: `index`, from 1 on, of `count`. It holds for that
 // evaluate alone; one it was not called for makes the first of one. The
 // frames of one rendered frame are evaluated in order, 1 to `count`, with the
-// same `count` and inputs and an output of their own each; an index out of
-// that order is refused there (sl::Result::eErrorInvalidParameter), as every
-// index after a refused one, up to the next 1. A rendered frame left before
-// its last one costs the next its missing evaluates. `count` may change with
-// each rendered frame. VK_ERROR_INITIALIZATION_FAILED: `index` is 0 or above
-// `count`, or `count` above what the card allows.
+// same `count` and inputs. One output image may serve all of them, if each is
+// read before the next evaluate writes it. An index out of that order is
+// refused there (sl::Result::eErrorInvalidParameter), as every index after a
+// refused one, up to the next 1. A rendered frame left before its last one
+// costs the next its missing evaluates. `count` may change with each rendered
+// frame. VK_ERROR_INITIALIZATION_FAILED: `index` is 0 or above `count`, or
+// `count` above what the card allows.
 VkResult slngxSetGeneratedFrame(uint32_t viewport, uint32_t index, uint32_t count);
 
 // SlngxPresentFrame with more than one generated frame: all of it holds here
