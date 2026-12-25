@@ -22,6 +22,8 @@ refresh = 1e9 / hz
 
 shown, asked = {}, []
 for line in open(path):
+    if not line.endswith("\n") or line.count(" ") != 2:
+        continue  # the application ended in the middle of it
     what, ident, ns = line.split()
     ident, ns = int(ident), int(ns)
     if not ident:
