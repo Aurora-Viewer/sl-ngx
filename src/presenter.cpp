@@ -1614,7 +1614,7 @@ void teardown(SlngxPresenter* p)
                 vkDestroySemaphore(p->dev, sem, nullptr);
         if (s.fence)
             vkDestroyFence(p->dev, s.fence, nullptr);
-        for (int h = 0; h < 2; h++)
+        for (uint32_t h = 0; h < kPresents; h++)
             if (s.presented[h] && (presentsOver || !s.presentPending[h]))
                 vkDestroyFence(p->dev, s.presented[h], nullptr);
         s = Slot{};
