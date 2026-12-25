@@ -19,6 +19,7 @@
 #include "sl/sl_reflex.h"
 
 #include "internal.h"
+#include "sl_ngx/present.h"
 
 #include <nvsdk_ngx_vk.h>
 #include <nvsdk_ngx_helpers.h>
@@ -32,6 +33,7 @@
 #include <dlfcn.h>
 #endif
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -40,6 +42,7 @@
 #include <mutex>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -125,6 +128,15 @@ struct Viewport
     NVSDK_NGX_Handle* fgHandle = nullptr;
     uint32_t fgWidth = 0, fgHeight = 0, fgFormat = 0, fgRenderWidth = 0, fgRenderHeight = 0;
     unsigned long long fgFrameId = 0;
+    // which generated frame the next evaluate makes (slngxSetGeneratedFrame),
+    // the first of one unless told
+    uint32_t fgIndex = 1, fgCount = 1;
+    // the rendered frame whose generated ones NGX has made some of and not
+    // all: how many it was told of and has made (0: none is under way),
+    // whether they start its history again, all of them alike, and whether
+    // the ones to come are refused, one having been refused
+    uint32_t fgSetCount = 0, fgSetMade = 0;
+    bool fgSetReset = false, fgSetBroken = false;
     // apart, so that one's success does not end the other's run
     Failures dlssFailures, rrFailures, fgFailures;
     // NGX refused the last frame: the next one starts its history again,
@@ -488,6 +500,20 @@ Result startNgx()
     g.started = true;
     LOG_INFO("sl-ngx: NGX started");
     return Result::eOk;
+}
+
+// The frames NGX generates per rendered one at most: 1 where it does not say,
+// 0 without frame generation.
+uint32_t maxGenerated()
+{
+    int available = 0;
+    NVSDK_NGX_Parameter_GetI(g.params, NVSDK_NGX_Parameter_FrameGeneration_Available, &available);
+    if (!available)
+        return 0;
+    unsigned int most = 0;
+    if (NVSDK_NGX_FAILED(NVSDK_NGX_Parameter_GetUI(g.params, NVSDK_NGX_DLSSG_Parameter_MultiFrameCountMax, &most)))
+        return 1;
+    return std::min(std::max(most, 1u), (unsigned int)SLNGX_MULTI_MAX);
 }
 
 // Whether NGX offers the feature on the device it started on, and why not.
@@ -974,7 +1000,8 @@ Result dlssdSetOptions(const sl::ViewportHandle& viewport, const sl::DLSSDOption
 //
 // Streamline's DLSS-G hooks the swapchain and is never evaluated by the
 // application. sl-ngx has no hook: the caller evaluates kFeatureDLSS_G itself
-// once per rendered frame and presents the frame it gets back before the
+// once per rendered frame, or once for each of the frames it wants between two
+// (slngxSetGeneratedFrame), and presents what it gets back before the
 // rendered one. Tags: kBufferTypeHUDLessColor (the rendered frame, display
 // size, without the interface), depth and motion vectors (the frame's, as
 // for DLSS, at render size), and, handed with the evaluate itself (the
@@ -986,9 +1013,21 @@ Result dlssdSetOptions(const sl::ViewportHandle& viewport, const sl::DLSSDOption
 // scaled by mvecScale into [-1,1], current to previous. NGX wants them in
 // pixels of the motion vector image, so the scale handed on is multiplied by
 // that image's size, as evaluate does for the upscaler.
+// `index` of `count`: which generated frame this makes.
 Result evaluateFg(VkCommandBuffer cmd, Viewport& vp, const sl::Constants& c, const std::map<sl::BufferType, Tag>& tags,
-    const std::map<sl::BufferType, Tag>& local)
+    const std::map<sl::BufferType, Tag>& local, uint32_t index, uint32_t count)
 {
+    if (index > 1 && (vp.fgSetBroken || index != vp.fgSetMade + 1 || count != vp.fgSetCount))
+    {
+        // (after a refused one, said already)
+        if (!vp.fgSetBroken)
+            logFailure(vp.fgFailures, 0, "sl-ngx: generated frame %u of %u asked for after %u of %u: not made", index,
+                count, vp.fgSetMade, vp.fgSetMade ? vp.fgSetCount : 0);
+        vp.fgSetBroken = true;
+        return Result::eErrorInvalidParameter;
+    }
+    // until this one is made
+    vp.fgSetBroken = true;
     const Tag* hudless = findTag(tags, sl::kBufferTypeHUDLessColor);
     const Tag* shown = findTag(local, sl::kBufferTypeScalingInputColor);
     const Tag* back = shown ? shown : hudless;
@@ -1046,6 +1085,14 @@ Result evaluateFg(VkCommandBuffer cmd, Viewport& vp, const sl::Constants& c, con
         vp.fgRenderHeight = mExt.height;
         vp.fgFrameId = 0;
         vp.fgRefused = false;
+        vp.fgSetMade = 0;
+        if (index > 1)
+        {
+            // the feature that made the ones before this is gone
+            logFailure(vp.fgFailures, 0, "sl-ngx: the frame generation's size changed at generated frame %u of %u: not made",
+                index, count);
+            return Result::eErrorInvalidParameter;
+        }
         LOG_INFO("sl-ngx: frame generation made, %ux%u (format %u), render %ux%u", bExt.width, bExt.height,
             back->resource.nativeFormat, mExt.width, mExt.height);
     }
@@ -1064,8 +1111,6 @@ Result evaluateFg(VkCommandBuffer cmd, Viewport& vp, const sl::Constants& c, con
     e.pMVecs = &mvecRes;
     e.pOutputInterpFrame = &outRes;
     NVSDK_NGX_DLSSG_Opt_Eval_Params o{};
-    o.multiFrameCount = 1;
-    o.multiFrameIndex = 1;
     std::memcpy(o.cameraViewToClip, &c.cameraViewToClip, sizeof o.cameraViewToClip);
     std::memcpy(o.clipToCameraView, &c.clipToCameraView, sizeof o.clipToCameraView);
     std::memcpy(o.clipToLensClip, &c.clipToLensClip, sizeof o.clipToLensClip);
@@ -1092,7 +1137,6 @@ Result evaluateFg(VkCommandBuffer cmd, Viewport& vp, const sl::Constants& c, con
     o.colorBuffersHDR = false;
     o.depthInverted = c.depthInverted == sl::Boolean::eTrue;
     o.cameraMotionIncluded = c.cameraMotionIncluded == sl::Boolean::eTrue;
-    o.reset = c.reset == sl::Boolean::eTrue || vp.fgFrameId == 0 || vp.fgRefused;
     o.orthoProjection = c.orthographicProjection == sl::Boolean::eTrue;
     o.motionVectorsInvalidValue = c.motionVectorsInvalidValue;
     o.motionVectorsDilated = c.motionVectorsDilated == sl::Boolean::eTrue;
@@ -1104,10 +1148,46 @@ Result evaluateFg(VkCommandBuffer cmd, Viewport& vp, const sl::Constants& c, con
     o.backbufferSubrectSize = {bExt.width, bExt.height};
     o.outputInterpSubrectBase = {oExt.left, oExt.top};
     o.outputInterpSubrectSize = {oExt.width, oExt.height};
-    // counted only once NGX takes the frame: after a refused first evaluate
-    // the next one is still the feature's first, with its reset
-    NVSDK_NGX_Parameter_SetULL(g.params, NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, vp.fgFrameId + 1);
-    NVSDK_NGX_Result r = NGX_VK_EVALUATE_DLSSG(cmd, vp.fgHandle, g.params, &e, &o);
+    auto evaluate = [&](uint32_t i, uint32_t n) {
+        o.multiFrameIndex = i;
+        o.multiFrameCount = n;
+        o.reset = vp.fgSetReset;
+        // counted only once NGX has made all of the rendered frame's: after a
+        // refused first evaluate the next one is still the feature's first,
+        // with its reset
+        NVSDK_NGX_Parameter_SetULL(g.params, NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, vp.fgFrameId + 1);
+        return NGX_VK_EVALUATE_DLSSG(cmd, vp.fgHandle, g.params, &e, &o);
+    };
+    NVSDK_NGX_Result r = NVSDK_NGX_Result_Success;
+    if (index == 1 && vp.fgSetMade)
+    {
+        // The rendered frame before never had all of its generated ones made
+        // (one was refused, or the caller stopped). NGX takes up no new frame
+        // until they are: it goes on between the two it holds, whatever the
+        // frame's id and the reset (driver 620.73.04; its guide lets a reset
+        // skip the rest). So the rest are made here, over this one's output.
+        while (vp.fgSetMade < vp.fgSetCount && !NVSDK_NGX_FAILED(r = evaluate(vp.fgSetMade + 1, vp.fgSetCount)))
+        {
+            vp.fgSetMade++;
+            VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &b,
+                0, nullptr, 0, nullptr);
+        }
+        if (vp.fgSetMade == vp.fgSetCount)
+        {
+            vp.fgSetMade = 0;
+            vp.fgFrameId++;
+        }
+    }
+    if (index == 1 && !vp.fgSetMade)
+    {
+        vp.fgSetCount = count;
+        vp.fgSetReset = c.reset == sl::Boolean::eTrue || vp.fgFrameId == 0 || vp.fgRefused;
+    }
+    if (!NVSDK_NGX_FAILED(r))
+        r = evaluate(index, count);
     // the shared parameters must not keep pointers to these locals
     for (const char* name : {NVSDK_NGX_DLSSG_Parameter_Backbuffer, NVSDK_NGX_DLSSG_Parameter_MVecs,
              NVSDK_NGX_DLSSG_Parameter_Depth, NVSDK_NGX_DLSSG_Parameter_HUDLess, NVSDK_NGX_DLSSG_Parameter_UI,
@@ -1123,16 +1203,22 @@ Result evaluateFg(VkCommandBuffer cmd, Viewport& vp, const sl::Constants& c, con
         // failed creation above answers eErrorNGXFailed and keeps none, so
         // the caller knows whether the next evaluate makes it again
         logFailure(vp.fgFailures, (uint32_t)r, "sl-ngx: NGX frame generation failed: %#x", (unsigned)r);
-        vp.fgRefused = true;
+        // (past the first, NGX has this rendered frame already)
+        vp.fgRefused = vp.fgRefused || index == 1;
         return Result::eErrorComputeFailed;
     }
+    vp.fgSetBroken = false;
+    vp.fgSetMade = index;
+    if (index < count)
+        return Result::eOk;
+    vp.fgSetMade = 0;
+    succeeded(vp.fgFailures, "frame generation");
     vp.fgRefused = false;
     if (++vp.fgFrameId == 1)
         LOG_INFO("sl-ngx: first frame generation: %ux%u from render %ux%u, motion scale %.1f %.1f, depth inverted %d, "
                  "interface %s",
             bExt.width, bExt.height, mExt.width, mExt.height, o.mvecScale[0], o.mvecScale[1], (int)o.depthInverted,
             shown && hudless ? "from the hudless difference" : "none");
-    succeeded(vp.fgFailures, "frame generation");
     return Result::eOk;
 }
 
@@ -1570,6 +1656,9 @@ SL_NGX_EXPORT Result slFreeResources(sl::Feature feature, const sl::ViewportHand
         it->second.fgHandle = nullptr;
         it->second.fgFrameId = 0;
         it->second.fgRefused = false;
+        it->second.fgIndex = it->second.fgCount = 1;
+        it->second.fgSetMade = 0;
+        it->second.fgSetBroken = false;
         it->second.fgFailures = Failures{};
         if (!it->second.handle && !it->second.hasDlss && !it->second.hasDlssd)
             g.viewports.erase(it);
@@ -1634,6 +1723,10 @@ SL_NGX_EXPORT Result slEvaluateFeature(sl::Feature feature, const sl::FrameToken
     if (vit == g.viewports.end())
         return Result::eErrorMissingInputParameter;
     Viewport& vp = vit->second;
+    // told for this evaluate alone, whatever becomes of it
+    uint32_t fgIndex = 1, fgCount = 1;
+    if (feature == sl::kFeatureDLSS_G)
+        fgIndex = std::exchange(vp.fgIndex, 1), fgCount = std::exchange(vp.fgCount, 1);
     auto fit = vp.frames.find((uint32_t)frame);
     if (fit == vp.frames.end() || !fit->second.hasConstants)
         return Result::eErrorMissingConstants;
@@ -1643,7 +1736,7 @@ SL_NGX_EXPORT Result slEvaluateFeature(sl::Feature feature, const sl::FrameToken
         tags[type] = tag;
 
     if (feature == sl::kFeatureDLSS_G)
-        return evaluateFg(reinterpret_cast<VkCommandBuffer>(cmdBuffer), vp, c, tags, local);
+        return evaluateFg(reinterpret_cast<VkCommandBuffer>(cmdBuffer), vp, c, tags, local, fgIndex, fgCount);
 
     const bool rr = feature == sl::kFeatureDLSS_RR;
     const Tag* colorIn = findTag(tags, sl::kBufferTypeScalingInputColor);
@@ -1826,6 +1919,30 @@ SL_NGX_EXPORT Result slEvaluateFeature(sl::Feature feature, const sl::FrameToken
     }
     succeeded(upscalerFailures(vp, rr), rr ? "Ray Reconstruction" : "DLSS");
     return Result::eOk;
+}
+
+// ---- several generated frames (include/sl_ngx/present.h) ----
+
+SL_NGX_EXPORT VkResult slngxGetMultiFrame(SlngxMultiFrame* out)
+{
+    if (!out || out->version != SLNGX_MULTI_VERSION)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    std::lock_guard<std::mutex> l(g.lock);
+    if (!g.started)
+        return VK_ERROR_DEVICE_LOST;
+    out->maxGenerated = maxGenerated();
+    return VK_SUCCESS;
+}
+
+SL_NGX_EXPORT VkResult slngxSetGeneratedFrame(uint32_t viewport, uint32_t index, uint32_t count)
+{
+    std::lock_guard<std::mutex> l(g.lock);
+    if (!g.started || !index || index > count || count > maxGenerated())
+        return VK_ERROR_INITIALIZATION_FAILED;
+    Viewport& vp = g.viewports[viewport];
+    vp.fgIndex = index;
+    vp.fgCount = count;
+    return VK_SUCCESS;
 }
 
 } // extern "C"

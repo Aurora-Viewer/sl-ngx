@@ -6,19 +6,25 @@
 // thread that presents on a queue of its own. Per rendered frame it waits on
 // the CPU for the application's `ready` timeline (never on the GPU: a wait
 // on another queue's work would hold the presenter's queue, and with it any
-// vkDeviceWaitIdle, behind the application), copies the generated frame into
-// a swapchain image and presents it, waits half the measured frame interval,
-// then copies and presents the rendered frame and signals `released`.
+// vkDeviceWaitIdle, behind the application), copies the first generated frame
+// into a swapchain image and presents it, then the other generated ones and
+// the rendered one, each a step after the one before, and signals `released`.
+// The step is the measured frame interval over the frames shown for each
+// rendered one.
 //
-// Present ids: the generated frame of frame number f is 2f+1, the rendered
-// one 2f+2, and Reflex's markers for frame f use 2f+2, as Streamline's
-// DLSS-G does with the frame the application presents. A swapchain's
-// present ids must increase: a frame whose number does not is presented
-// without ids (0) and without the presenter's markers.
+// Present ids: a frame number has kIdStride of them, however many frames are
+// generated. The rendered frame's is the last, and Reflex's markers use it, as
+// Streamline's DLSS-G does with the frame the application presents. A
+// swapchain's present ids must increase: a frame whose number does not is
+// presented without ids (0) and without the presenter's markers.
 //
 // Built against Vulkan headers without VK_NV_low_latency2, VK_KHR_present_id2
 // or VK_EXT_present_timing, the parts that need them are left out and their
 // device bits are ignored (SLNGX_HAVE_* below).
+//
+// Built with -DSLNGX_PACING_LOG, a presenter writes when each present was made
+// and when the display started to show it to the file the environment names
+// in SLNGX_PACING_LOG (tests/pacing.py reads it).
 
 #include "internal.h"
 #include "sl/sl_pcl.h"
@@ -35,6 +41,11 @@
 #include <set>
 #include <thread>
 #include <vector>
+#ifdef SLNGX_PACING_LOG
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#endif
 
 #ifdef _WIN32
 #define SL_NGX_EXPORT __declspec(dllexport)
@@ -63,6 +74,9 @@ namespace
 {
 
 constexpr uint32_t kSlots = 3;
+// The presents of one rendered frame: the generated ones by their index, the
+// rendered one's place last, whatever the count.
+constexpr uint32_t kReal = SLNGX_MULTI_MAX, kPresents = kReal + 1;
 constexpr uint64_t kReadyTimeoutNs = 1000000000ull;
 constexpr uint64_t kSleepTimeoutNs = 200000000ull;
 // The longest slReflexSleep waits for the driver, on top of the frame limit:
@@ -86,21 +100,61 @@ constexpr auto kGateStep = std::chrono::milliseconds(1);
 constexpr uint32_t kTimingQueue = 64;
 using Clock = std::chrono::steady_clock;
 
+// Present ids. Reflex's markers name a rendered frame before it is handed
+// over, so its id may not depend on how many are generated for it: every
+// frame has kIdStride ids, the last the rendered frame's, the generated ones
+// those right before it. 0 is no id.
+constexpr uint64_t kIdStride = 8;
+static_assert(kPresents <= kIdStride);
+
+constexpr uint64_t realPresentId(uint32_t frame)
+{
+    return kIdStride * frame + kIdStride;
+}
+
+constexpr uint64_t generatedPresentId(uint64_t realId, uint32_t index, uint32_t count)
+{
+    return realId ? realId - count + index : 0;
+}
+
+constexpr bool isRealId(uint64_t id)
+{
+    return id % kIdStride == 0;
+}
+
+constexpr uint64_t frameOfRealId(uint64_t id)
+{
+    return id >= kIdStride ? id / kIdStride - 1 : 0;
+}
+
 #define PLOG_INFO(...) slngx::log(sl::LogType::eInfo, __VA_ARGS__)
 #define PLOG_WARN(...) slngx::log(sl::LogType::eWarn, __VA_ARGS__)
 #define PLOG_ERROR(...) slngx::log(sl::LogType::eError, __VA_ARGS__)
 
 struct Slot
 {
-    VkCommandBuffer cb[2]{};
-    VkSemaphore acquired[2]{};
+    VkCommandBuffer cb[kPresents]{};
+    VkSemaphore acquired[kPresents]{};
     VkFence fence = VK_NULL_HANDLE;
-    bool timed[2]{};
-    // with present fences (maint1): what each half's last present signals
+    bool timed[kPresents]{};
+    // with present fences (maint1): what each place's last present signals
     // once the presentation engine is done with its semaphore, and whether
     // that present is outstanding
-    VkFence presented[2]{};
-    bool presentPending[2]{};
+    VkFence presented[kPresents]{};
+    bool presentPending[kPresents]{};
+};
+
+// A frame handed over, by slngxPresent or slngxPresentMulti.
+struct Frame
+{
+    uint32_t frame = 0;
+    uint32_t count = 0; // of `generated`
+    SlngxPresentImage generated[SLNGX_MULTI_MAX]{};
+    SlngxPresentImage real{};
+    VkSemaphore ready = VK_NULL_HANDLE;
+    uint64_t readyValue = 0;
+    VkSemaphore released = VK_NULL_HANDLE;
+    uint64_t releasedValue = 0;
 };
 
 // Reflex's options, kept for every swapchain the presenter makes.
@@ -168,12 +222,12 @@ struct SlngxPresenter
     // handed-over frames and the thread's state
     std::mutex m;
     std::condition_variable cv;
-    std::deque<SlngxPresentFrame> queued;
+    std::deque<Frame> queued;
     bool busy = false, paused = false, stop = false, lost = false, remake = false;
     VkResult failed = VK_SUCCESS;  // an error the presenter cannot go on after
     uint32_t wantW = 0, wantH = 0;
     SlngxPresenterStats stats{};
-    double intervalAvgNs = 0, copyAvgMs = 0, halfAvgNs = 0;
+    double intervalAvgNs = 0, copyAvgMs = 0;
     Clock::time_point lastReady{};
     bool haveLastReady = false;
 
@@ -220,6 +274,20 @@ struct SlngxPresenter
 
 namespace
 {
+
+#ifdef SLNGX_PACING_LOG
+// One line: what, the present's id, a time in ns. Under swapLock, which every
+// present and every reading of the shown times holds.
+void pacingLog(const char* what, uint64_t id, uint64_t ns)
+{
+    static std::FILE* f = [] {
+        const char* path = std::getenv("SLNGX_PACING_LOG");
+        return path && *path ? std::fopen(path, "w") : nullptr;
+    }();
+    if (f)
+        std::fprintf(f, "%s %" PRIu64 " %" PRIu64 "\n", what, id, ns);
+}
+#endif
 
 std::mutex gp;                       // guards gPresenter, gCreating, gEnded and gSleepers
 std::condition_variable gpCv;
@@ -268,7 +336,7 @@ void applySleepMode(SlngxPresenter* p)
 #endif
 }
 
-void hostRelease(SlngxPresenter* p, const SlngxPresentFrame& f)
+void hostRelease(SlngxPresenter* p, const Frame& f)
 {
     if (!f.released)
         return;
@@ -296,10 +364,10 @@ void destroySwapchainParts(SlngxPresenter* p, VkSwapchainKHR sc, std::vector<VkS
 // before a swapchain is destroyed is all there is (the usual practice).
 VkResult waitPresented(SlngxPresenter* p)
 {
-    VkFence fences[kSlots * 2];
+    VkFence fences[kSlots * kPresents];
     uint32_t n = 0;
     for (auto& s : p->slots)
-        for (int h = 0; h < 2; h++)
+        for (uint32_t h = 0; h < kPresents; h++)
             if (s.presentPending[h])
                 fences[n++] = s.presented[h];
     if (!n)
@@ -307,7 +375,7 @@ VkResult waitPresented(SlngxPresenter* p)
     VkResult r = vkWaitForFences(p->dev, n, fences, VK_TRUE, kReadyTimeoutNs);
     if (r == VK_SUCCESS)
         for (auto& s : p->slots)
-            s.presentPending[0] = s.presentPending[1] = false;
+            std::fill(std::begin(s.presentPending), std::end(s.presentPending), false);
     return r;
 }
 
@@ -454,7 +522,7 @@ VkResult makeSwapchain(SlngxPresenter* p)
         ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform;
     ci.compositeAlpha = compositeAlpha(caps.supportedCompositeAlpha);
     // FIFO: the only mode where every present reaches the display in order
-    // without tearing; the pacer's half-frame wait spaces the pair
+    // without tearing; the thread's waits space a frame's presents
     ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
     ci.clipped = VK_TRUE;
     VkSwapchainKHR sc = VK_NULL_HANDLE;
@@ -545,21 +613,21 @@ VkResult makeSwapchain(SlngxPresenter* p)
 void readTimestamps(SlngxPresenter* p, uint32_t slot)
 {
     Slot& s = p->slots[slot];
-    if (!p->queries || !(s.timed[0] || s.timed[1]))
+    if (!p->queries || std::none_of(std::begin(s.timed), std::end(s.timed), [](bool t) { return t; }))
         return;
     double ms = 0;
-    // each half separately: a frame without a generated image leaves the first unwritten
-    for (int h = 0; h < 2; h++)
+    // each present separately: a frame with fewer generated images leaves some unwritten
+    for (uint32_t h = 0; h < kPresents; h++)
     {
         if (!s.timed[h])
             continue;
         uint64_t v[2][2]{};
-        VkResult r = vkGetQueryPoolResults(p->dev, p->queries, slot * 4 + h * 2, 2, sizeof(v), v, sizeof(v[0]),
+        VkResult r = vkGetQueryPoolResults(p->dev, p->queries, (slot * kPresents + h) * 2, 2, sizeof(v), v, sizeof(v[0]),
             VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
         if ((r == VK_SUCCESS || r == VK_NOT_READY) && v[0][1] && v[1][1] && v[1][0] >= v[0][0])
             ms += (double)(v[1][0] - v[0][0]) * p->tsPeriodNs / 1e6;
     }
-    s.timed[0] = s.timed[1] = false;
+    std::fill(std::begin(s.timed), std::end(s.timed), false);
     std::lock_guard<std::mutex> l(p->m);
     p->copyAvgMs = p->copyAvgMs ? p->copyAvgMs * 0.9 + ms * 0.1 : ms;
     p->stats.copyGpuMs = (float)p->copyAvgMs;
@@ -606,8 +674,11 @@ void countShown(SlngxPresenter* p)
                 if (!pt[i].reportComplete)
                     continue;
                 complete++;
+#ifdef SLNGX_PACING_LOG
+                pacingLog("shown", pt[i].presentId, pt[i].presentStageCount ? st[i].time : 0);
+#endif
                 if (pt[i].presentStageCount && st[i].time)
-                    (pt[i].presentId & 1 ? generated : real)++;
+                    (isRealId(pt[i].presentId) ? real : generated)++;
             }
             if (r == VK_SUCCESS)
                 break;
@@ -803,7 +874,7 @@ VkResult acquire(SlngxPresenter* p, VkSemaphore semaphore, uint32_t& index)
     return r;
 }
 
-// Waits for a half's present fence, which a present of kSlots frames ago
+// Waits for a place's present fence, which a present of kSlots frames ago
 // signals. VK_TIMEOUT: the wait was given up (waitOn).
 VkResult waitPresentFence(SlngxPresenter* p, VkFence fence)
 {
@@ -908,11 +979,12 @@ bool transient(VkResult r)
     return r >= 0 || r == VK_ERROR_OUT_OF_DATE_KHR;
 }
 
-// Copies one image into a swapchain image and presents it. `last`: the
+// Copies one image into a swapchain image and presents it, at the slot's
+// place `h` (a generated frame's index, or kReal). `last`: the
 // frame's final submit, which signals `released` and the slot's fence;
 // `releaseSubmitted` tells whether that submit went in.
-VkResult presentOne(SlngxPresenter* p, uint32_t slot, int h, const SlngxPresentImage& src, uint64_t id,
-    uint64_t markerId, const SlngxPresentFrame* last, bool& releaseSubmitted)
+VkResult presentOne(SlngxPresenter* p, uint32_t slot, uint32_t h, const SlngxPresentImage& src, uint64_t id,
+    uint64_t markerId, const Frame* last, bool& releaseSubmitted)
 {
     Slot& s = p->slots[slot];
     // the frame before shown, before anything of this one is touched
@@ -920,7 +992,7 @@ VkResult presentOne(SlngxPresenter* p, uint32_t slot, int h, const SlngxPresentI
         return w;
     if (s.presentPending[h])
     {
-        // this half's present fence, before anything is acquired: a late
+        // this place's present fence, before anything is acquired: a late
         // one leaves nothing pending behind it
         VkResult w = waitPresentFence(p, s.presented[h]);
         if (w != VK_SUCCESS)
@@ -961,6 +1033,7 @@ VkResult presentOne(SlngxPresenter* p, uint32_t slot, int h, const SlngxPresentI
     // from here on a failure leaves the acquired image and its semaphore
     // pending: the presenter cannot go on with this swapchain's sync objects
     VkCommandBuffer cb = s.cb[h];
+    const uint32_t query = (slot * kPresents + h) * 2;
     r = vkResetCommandBuffer(cb, 0);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -973,8 +1046,8 @@ VkResult presentOne(SlngxPresenter* p, uint32_t slot, int h, const SlngxPresentI
     }
     if (p->queries)
     {
-        vkCmdResetQueryPool(cb, p->queries, slot * 4 + h * 2, 2);
-        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, p->queries, slot * 4 + h * 2);
+        vkCmdResetQueryPool(cb, p->queries, query, 2);
+        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, p->queries, query);
     }
     const bool asIs = src.layout == VK_IMAGE_LAYOUT_GENERAL || src.layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     const VkImageLayout srcLayout = asIs ? src.layout : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -998,7 +1071,7 @@ VkResult presentOne(SlngxPresenter* p, uint32_t slot, int h, const SlngxPresentI
         barrier(cb, src.image, srcLayout, src.layout, VK_ACCESS_TRANSFER_READ_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
     if (p->queries)
-        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, p->queries, slot * 4 + h * 2 + 1);
+        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, p->queries, query + 1);
     r = vkEndCommandBuffer(cb);
     if (r != VK_SUCCESS)
     {
@@ -1092,6 +1165,9 @@ VkResult presentOne(SlngxPresenter* p, uint32_t slot, int h, const SlngxPresentI
 #if SLNGX_HAVE_LL2
         marker(p, VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_START_NV, markerId);
 #endif
+#ifdef SLNGX_PACING_LOG
+        pacingLog("present", id, (uint64_t)std::chrono::nanoseconds(Clock::now().time_since_epoch()).count());
+#endif
         r = vkQueuePresentKHR(p->queue, &pi);
 #if SLNGX_HAVE_LL2
         marker(p, VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_END_NV, markerId);
@@ -1135,14 +1211,14 @@ VkResult presentOne(SlngxPresenter* p, uint32_t slot, int h, const SlngxPresentI
     {
         std::lock_guard<std::mutex> l(p->m);
         if (shown)
-            (h ? p->stats.realPresented : p->stats.generatedPresented)++;
+            (h == kReal ? p->stats.realPresented : p->stats.generatedPresented)++;
         else
             p->notPrompt = true;
     }
     return r;
 }
 
-void stopOnError(SlngxPresenter* p, VkResult r, const SlngxPresentFrame& f)
+void stopOnError(SlngxPresenter* p, VkResult r, const Frame& f)
 {
     PLOG_ERROR("sl-ngx presenter: frame %u -> %d", f.frame, r);
     if (!transient(r))
@@ -1154,10 +1230,10 @@ void stopOnError(SlngxPresenter* p, VkResult r, const SlngxPresentFrame& f)
     p->stats.lastError = r;
 }
 
-// A half of the frame was not presented: what is said of it. A window that
+// One of the frame's images was not presented: what is said of it. A window that
 // takes no frames (VK_TIMEOUT) is no error: it is said once, as it starts
 // and ends (block), and counted.
-void halfStopped(SlngxPresenter* p, VkResult r, const SlngxPresentFrame& f)
+void presentStopped(SlngxPresenter* p, VkResult r, const Frame& f)
 {
     if (r == VK_TIMEOUT)
     {
@@ -1170,7 +1246,7 @@ void halfStopped(SlngxPresenter* p, VkResult r, const SlngxPresentFrame& f)
 
 // The frame is not presented: release it (unless its final submit already
 // does, or the device is lost) and count it skipped.
-void skipFrame(SlngxPresenter* p, const SlngxPresentFrame& f, bool releaseSubmitted)
+void skipFrame(SlngxPresenter* p, const Frame& f, bool releaseSubmitted)
 {
     bool lost;
     {
@@ -1199,7 +1275,7 @@ void skipFrame(SlngxPresenter* p, const SlngxPresentFrame& f, bool releaseSubmit
 // the GPU signals it after the frames before, and not before it is done
 // with them. Where that submit fails the presenter stops, the frame
 // unreleased (drain's rule).
-void dropFrame(SlngxPresenter* p, const SlngxPresentFrame& f)
+void dropFrame(SlngxPresenter* p, const Frame& f)
 {
     if (f.released)
     {
@@ -1258,7 +1334,7 @@ void paceGate(SlngxPresenter* p, double readyWaitMs)
     }
 }
 
-void process(SlngxPresenter* p, const SlngxPresentFrame& f)
+void process(SlngxPresenter* p, const Frame& f)
 {
     {
         std::unique_lock<std::mutex> l(p->m);
@@ -1293,7 +1369,7 @@ void process(SlngxPresenter* p, const SlngxPresentFrame& f)
         return;
     }
     const auto ready = Clock::now();
-    double halfNs;
+    double stepNs; // between two of the frame's presents
     bool remake;
     {
         std::lock_guard<std::mutex> l(p->m);
@@ -1307,9 +1383,10 @@ void process(SlngxPresenter* p, const SlngxPresentFrame& f)
         p->lastReady = ready;
         p->haveLastReady = true;
         p->stats.intervalMs = (float)(p->intervalAvgNs / 1e6);
-        halfNs = std::min(p->intervalAvgNs / 2, 50e6);
-        p->halfAvgNs = halfNs;
-        p->stats.presentHalfMs = (float)(halfNs / 1e6);
+        // (a slow frame rate does not hold a frame for longer than 100 ms;
+        // a rendered frame alone counts as one with a generated one)
+        stepNs = std::min(p->intervalAvgNs, 100e6) / (std::max(f.count, 1u) + 1);
+        p->stats.presentHalfMs = (float)(stepNs / 1e6);
         remake = p->remake;
         paceGate(p, std::chrono::duration<double, std::milli>(ready - taken).count());
     }
@@ -1354,7 +1431,7 @@ void process(SlngxPresenter* p, const SlngxPresentFrame& f)
     }
     readTimestamps(p, slot);
 
-    uint64_t realId = 2ull * f.frame + 2;
+    uint64_t realId = realPresentId(f.frame);
     if (realId <= p->lastRealId)
     {
         if (!p->idWarned)
@@ -1364,28 +1441,29 @@ void process(SlngxPresenter* p, const SlngxPresentFrame& f)
     }
     else
         p->lastRealId = realId;
-    const uint64_t generatedId = realId ? realId - 1 : 0;
     {
         std::lock_guard<std::mutex> l(p->m);
         p->notPrompt = false;
     }
 
     bool released = false;
-    if (f.generated.image)
+    // the first at once, each other a step after the one before, counted from
+    // `ready`: a late present does not move the ones after it
+    for (uint32_t i = 0; i < f.count; i++)
     {
-        r = presentOne(p, slot, 0, f.generated, generatedId, realId, nullptr, released);
+        r = presentOne(p, slot, i, f.generated[i], generatedPresentId(realId, i, f.count), realId, nullptr, released);
         if (r != VK_SUCCESS)
         {
-            halfStopped(p, r, f);
+            presentStopped(p, r, f);
             skipFrame(p, f, false);
             return;
         }
-        std::this_thread::sleep_until(ready + std::chrono::nanoseconds((int64_t)halfNs));
+        std::this_thread::sleep_until(ready + std::chrono::nanoseconds((int64_t)(stepNs * (i + 1))));
     }
-    r = presentOne(p, slot, 1, f.real, realId, realId, &f, released);
+    r = presentOne(p, slot, kReal, f.real, realId, realId, &f, released);
     if (r != VK_SUCCESS)
     {
-        halfStopped(p, r, f);
+        presentStopped(p, r, f);
         skipFrame(p, f, released);
         return;
     }
@@ -1396,7 +1474,7 @@ void run(SlngxPresenter* p)
 {
     for (;;)
     {
-        SlngxPresentFrame f;
+        Frame f;
         {
             std::unique_lock<std::mutex> l(p->m);
             p->cv.wait(l, [&] { return p->stop || (!p->paused && !p->queued.empty()); });
@@ -1435,7 +1513,7 @@ void run(SlngxPresenter* p)
 // presenter, and the frames still queued stay unreleased.
 VkResult drain(SlngxPresenter* p, std::unique_lock<std::mutex>& l)
 {
-    std::deque<SlngxPresentFrame> left;
+    std::deque<Frame> left;
     left.swap(p->queued);
     const bool lost = p->lost;
     l.unlock();
@@ -1668,7 +1746,7 @@ sl::Result pclSetMarker(sl::PCLMarker m, const sl::FrameToken& frame)
         return Result::eOk;
     std::lock_guard<std::mutex> s(p->swapLock);
     if (p->swapchain)
-        marker(p, vk, 2ull * (uint32_t)frame + 2);
+        marker(p, vk, realPresentId((uint32_t)frame));
 #else
     (void)m, (void)frame;
 #endif
@@ -1717,7 +1795,7 @@ sl::Result reflexGetState(sl::ReflexState& state)
     {
         const auto& v = reports[i];
         auto& o = state.frameReport[i];
-        o.frameID = v.presentID >= 2 ? v.presentID / 2 - 1 : 0;
+        o.frameID = frameOfRealId(v.presentID);
         o.inputSampleTime = v.inputSampleTimeUs;
         o.simStartTime = v.simStartTimeUs;
         o.simEndTime = v.simEndTimeUs;
@@ -1778,6 +1856,24 @@ void abandonPresenter()
 }
 
 } // namespace slngx
+
+namespace
+{
+
+// What SlngxPresentFrame and SlngxPresentFrames both hold.
+template <class T> Frame frameOf(const T& f)
+{
+    Frame o;
+    o.frame = f.frame;
+    o.real = f.real;
+    o.ready = f.ready;
+    o.readyValue = f.readyValue;
+    o.released = f.released;
+    o.releasedValue = f.releasedValue;
+    return o;
+}
+
+} // namespace
 
 extern "C" {
 
@@ -1900,7 +1996,7 @@ SL_NGX_EXPORT VkResult slngxPresenterCreate(const SlngxPresenterDesc* desc, Slng
         VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         ai.commandPool = p->pool;
         ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        ai.commandBufferCount = 2;
+        ai.commandBufferCount = kPresents;
         r = vkAllocateCommandBuffers(p->dev, &ai, s.cb);
         VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         for (auto& sem : s.acquired)
@@ -1928,7 +2024,7 @@ SL_NGX_EXPORT VkResult slngxPresenterCreate(const SlngxPresenterDesc* desc, Slng
     {
         VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
-        qci.queryCount = kSlots * 4;
+        qci.queryCount = kSlots * kPresents * 2;
         if (vkCreateQueryPool(p->dev, &qci, nullptr, &p->queries) != VK_SUCCESS)
             p->queries = VK_NULL_HANDLE;
         p->tsPeriodNs = props.limits.timestampPeriod;
@@ -1972,12 +2068,10 @@ bool validImage(const SlngxPresentImage& i)
         i.layout != VK_IMAGE_LAYOUT_PREINITIALIZED;
 }
 
-} // namespace
-
-SL_NGX_EXPORT VkResult slngxPresent(SlngxPresenter* p, const SlngxPresentFrame* f, uint64_t timeoutNs)
+// Hands a frame over (slngxPresent, slngxPresentMulti): `p` is not null.
+VkResult handOver(SlngxPresenter* p, const Frame& f, uint64_t timeoutNs)
 {
-    if (!p || !f || f->version != SLNGX_PRESENTER_VERSION || !validImage(f->real) || !f->ready ||
-        (f->generated.image && !validImage(f->generated)))
+    if (!f.ready || !validImage(f.real) || !std::all_of(f.generated, f.generated + f.count, validImage))
         return VK_ERROR_INITIALIZATION_FAILED;
     if (!live(p))
         return VK_ERROR_DEVICE_LOST;
@@ -2001,12 +2095,35 @@ SL_NGX_EXPORT VkResult slngxPresent(SlngxPresenter* p, const SlngxPresentFrame* 
         return VK_TIMEOUT;
     if (VkResult r = refused(); r != VK_SUCCESS)
         return r;
-    p->queued.push_back(*f);
+    p->queued.push_back(f);
     p->queuedAt = Clock::now();
     p->stats.framesAccepted++;
     l.unlock();
     p->cv.notify_all();
     return VK_SUCCESS;
+}
+
+} // namespace
+
+SL_NGX_EXPORT VkResult slngxPresent(SlngxPresenter* p, const SlngxPresentFrame* f, uint64_t timeoutNs)
+{
+    if (!p || !f || f->version != SLNGX_PRESENTER_VERSION)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    Frame o = frameOf(*f);
+    o.count = f->generated.image ? 1 : 0;
+    o.generated[0] = f->generated;
+    return handOver(p, o, timeoutNs);
+}
+
+SL_NGX_EXPORT VkResult slngxPresentMulti(SlngxPresenter* p, const SlngxPresentFrames* f, uint64_t timeoutNs)
+{
+    if (!p || !f || f->version != SLNGX_MULTI_VERSION || f->generatedCount > SLNGX_MULTI_MAX ||
+        (f->generatedCount && !f->generated))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    Frame o = frameOf(*f);
+    o.count = f->generatedCount;
+    std::copy_n(f->generated, f->generatedCount, o.generated);
+    return handOver(p, o, timeoutNs);
 }
 
 SL_NGX_EXPORT void slngxPresenterResize(SlngxPresenter* p, uint32_t width, uint32_t height)

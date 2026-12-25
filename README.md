@@ -60,6 +60,7 @@ tests/smoke /folder/with/the/models rr     # Ray Reconstruction
 tests/smoke /folder/with/the/models rr-guides  # the same with its two optional guides tagged
 tests/smoke /folder/with/the/models abandon  # DLSS again on a second device
 tests/smoke /folder/with/the/models fg     # Frame Generation
+tests/smoke /folder/with/the/models fg-multi  # one to five generated frames for a rendered one, each at its place
 tests/smoke /folder/with/the/models fg-abandon  # Frame Generation again on a second device
 tests/smoke /folder/with/the/models exposure  # DLSS with its exposure tagged, allocated before the tags
 tests/smoke /folder/with/the/models auto-exposure  # the same with no exposure tagged
@@ -80,6 +81,8 @@ tests/present
 tests/present blocked   # only a window that takes no frames
 tests/present hidden    # only a window whose presents are not shown
 tests/present late      # only a Reflex sleep and a copy that do not end in time
+# when the display showed each present, from an application that runs with a library built with -DSLNGX_PACING_LOG:
+# SLNGX_PACING_LOG=/tmp/pacing.log the-application; tests/pacing.py /tmp/pacing.log 120
 ```
 
 ## What is implemented
@@ -109,7 +112,7 @@ Differences from Streamline:
   present hooks, no D3D, and no features beyond the ones above.
 - Frame generation is evaluated by the application, as DLSS is: there is
   no swapchain hook to present the generated frame, and no
-  `sl_dlss_g.h` or its options. Once per rendered frame, tag
+  `sl_dlss_g.h` or its options. For each rendered frame, tag
   `kBufferTypeHUDLessColor` (the frame at display size, without the
   interface), depth and motion vectors (as for DLSS), then call
   `slEvaluateFeature(kFeatureDLSS_G, …)` with the viewport and, as
@@ -118,7 +121,11 @@ Differences from Streamline:
   (`kBufferTypeScalingInputColor`; NGX then finds the interface where the
   two frames differ and carries it into the generated frame as it is,
   instead of interpolating it). Present the output, then the rendered
-  frame. One generated frame per rendered frame, colour buffers in LDR.
+  frame. Colour buffers in LDR.
+  Multi frame generation is an evaluate for each generated frame:
+  `slngxGetMultiFrame` says how many the card allows, up to five, and
+  `slngxSetGeneratedFrame` which one the next evaluate makes
+  (`include/sl_ngx/present.h`). Without it an evaluate makes the only one.
   The feature is made at the first evaluate and again when the sizes or
   format change; `slAllocateResources` does nothing for it. A failed
   evaluate returns `eErrorNGXFailed` only when NGX did not make the
@@ -150,7 +157,9 @@ Differences from Streamline:
   per rendered frame, the generated frame and the rendered one. On a queue
   of its own (`slGetFeatureRequirements(kFeatureDLSS_G)` asks for one more
   graphics queue) it copies the generated frame into its swapchain and
-  presents it, then the rendered one half a frame later, in FIFO. The
+  presents it, then the rendered one half a frame later, in FIFO. Several
+  generated frames are handed over with `slngxPresentMulti` and shown evenly
+  spaced over the frame, the rendered one last. The
   requirements name the device extensions it uses where the device has
   them; the application enables each with its feature
   (`presentId`, `presentId2`, `presentWait2`, `presentTiming`,
@@ -172,9 +181,10 @@ Differences from Streamline:
   presenter's thread does not wait for the queue. The calling contract
   (queue families, formats, frame numbers, error codes) is in `present.h`.
 - Reflex and PCL need the presenter: they use `VK_NV_low_latency2` on its
-  swapchain, with the present id `2 × frame + 2` (the rendered frame's
-  present), and do nothing without one. `slReflexSleep` returns at once
-  while Reflex is off with no frame limit. `ReflexOptions::frameLimitUs`
+  swapchain, with the present id `8 × frame + 8` (the rendered frame's
+  present; the generated frames' come right before it), and do nothing
+  without one. `slReflexSleep` returns at once while Reflex is off with no
+  frame limit. `ReflexOptions::frameLimitUs`
   becomes the swapchain's minimum frame interval, which the driver applies
   per rendered frame (between Reflex sleeps), not per present:
   `tests/present` measures 100 ms rendered frames with both frames of each
