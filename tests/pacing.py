@@ -7,7 +7,11 @@ Reads the log of a libsl_ngx.so built with -DSLNGX_PACING_LOG (presenter.cpp),
 where the driver has VK_EXT_present_timing: when the display started to show
 each present. Prints, for each number of presents per rendered frame, the gap
 before each place of the frame (1: the first generated one, after the rendered
-frame before it), in refreshes: how many of each length, and the mean.
+frame before it), in refreshes: how many of each length, and the mean. A
+display shows a present for whole refreshes, so where a frame takes 4 of them
+for 3 presents one gap is twice the others at best, at the same place while the
+rates hold: the last line counts the frames as even as that allows, each
+present less than a refresh from where an even spread has it.
 """
 import collections
 import statistics
@@ -30,7 +34,7 @@ for line in open(path):
         continue
     if what == "shown":
         shown[ident] = ns
-    else:
+    elif what == "present":
         asked.append(ident)
 
 frames = collections.defaultdict(list)  # rendered frame -> its present ids, in order
@@ -40,6 +44,7 @@ for ident in asked:
 first = min((t for t in shown.values() if t), default=0)
 runs = collections.defaultdict(lambda: collections.defaultdict(list))  # presents a frame -> place -> gaps
 spans = collections.defaultdict(list)
+even = collections.defaultdict(list)  # presents a frame -> whether each frame is as even as the refresh allows
 unseen = collections.Counter()
 backwards = 0
 order = [i for i in asked if shown.get(i, 0) >= first + skip * 1e9]
@@ -57,6 +62,9 @@ for frame, ids in frames.items():
     last = frames.get(frame - 1)
     if last and ids[-1] in known and last[-1] in known and ids[-1] % STRIDE == 0:
         spans[len(ids)].append((shown[ids[-1]] - shown[last[-1]]) / refresh)
+        if all(i in known for i in ids):
+            at = [round((shown[i] - shown[last[-1]]) / refresh) for i in ids]
+            even[len(ids)].append(all(abs(t - (k + 1) * at[-1] / len(ids)) < 0.999 for k, t in enumerate(at)))
 for i in asked:
     if i not in shown or not shown[i]:
         unseen[len(frames[(i - 1) // STRIDE])] += 1
@@ -82,3 +90,5 @@ for n in sorted(runs):
         print(f"  place {place}: mean {mean:.3f} ({100 * (mean / ideal - 1):+.1f} %), "
               + ", ".join(f"{k}: {100 * c / len(gaps):.1f} %" for k, c in sorted(whole.items())))
     print(f"  one refresh: {100 * one / total:.2f} %, within one refresh of even: {100 * near / total:.2f} %")
+    if even[n]:
+        print(f"  frames as even as the refresh allows: {100 * statistics.mean(even[n]):.2f} % of {len(even[n])}")

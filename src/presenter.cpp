@@ -10,7 +10,8 @@
 // into a swapchain image and presents it, then the other generated ones and
 // the rendered one, each a step after the one before, and signals `released`.
 // The step is the measured frame interval over the frames shown for each
-// rendered one.
+// rendered one. Each is copied as soon as the one before is presented, and
+// waits for its time copied.
 //
 // Present ids: a frame number has kIdStride of them, however many frames are
 // generated. The rendered frame's is the last, and Reflex's markers use it, as
@@ -979,12 +980,12 @@ bool transient(VkResult r)
     return r >= 0 || r == VK_ERROR_OUT_OF_DATE_KHR;
 }
 
-// Copies one image into a swapchain image and presents it, at the slot's
-// place `h` (a generated frame's index, or kReal). `last`: the
+// Copies one image into a swapchain image (`index`), at the slot's place `h` (a
+// generated frame's index, or kReal), for showOne to present. `last`: the
 // frame's final submit, which signals `released` and the slot's fence;
 // `releaseSubmitted` tells whether that submit went in.
-VkResult presentOne(SlngxPresenter* p, uint32_t slot, uint32_t h, const SlngxPresentImage& src, uint64_t id,
-    uint64_t markerId, const Frame* last, bool& releaseSubmitted)
+VkResult copyOne(SlngxPresenter* p, uint32_t slot, uint32_t h, const SlngxPresentImage& src, const Frame* last,
+    bool& releaseSubmitted, uint32_t& index)
 {
     Slot& s = p->slots[slot];
     // the frame before shown, before anything of this one is touched
@@ -1008,7 +1009,6 @@ VkResult presentOne(SlngxPresenter* p, uint32_t slot, uint32_t h, const SlngxPre
             return w;
         }
     }
-    uint32_t index = 0;
     VkResult r = VK_ERROR_OUT_OF_DATE_KHR;
     for (int attempt = 0; attempt < 2 && r == VK_ERROR_OUT_OF_DATE_KHR; attempt++)
     {
@@ -1107,7 +1107,14 @@ VkResult presentOne(SlngxPresenter* p, uint32_t slot, uint32_t h, const SlngxPre
     if (last)
         releaseSubmitted = true;
     s.timed[h] = p->queries != VK_NULL_HANDLE;
+    return VK_SUCCESS;
+}
 
+// Presents what copyOne left in the swapchain image `index`, for the same place.
+VkResult showOne(SlngxPresenter* p, uint32_t slot, uint32_t h, uint32_t index, uint64_t id, uint64_t markerId)
+{
+    Slot& s = p->slots[slot];
+    VkResult r = VK_SUCCESS;
     const void* chain = nullptr;
     bool timed = false;
 #if SLNGX_HAVE_TIMING
@@ -1448,24 +1455,28 @@ void process(SlngxPresenter* p, const Frame& f)
 
     bool released = false;
     // the first at once, each other a step after the one before, counted from
-    // `ready`: a late present does not move the ones after it
-    for (uint32_t i = 0; i < f.count; i++)
+    // `ready`: a late present does not move the ones after it. Each is copied as
+    // soon as the one before is presented, not when it is due: a copy can wait
+    // behind a long pass of the application's on the GPU (one of 7 ms held it
+    // that long), and has the step for it.
+    for (uint32_t i = 0; i <= f.count; i++)
     {
-        r = presentOne(p, slot, i, f.generated[i], generatedPresentId(realId, i, f.count), realId, nullptr, released);
+        const bool last = i == f.count;
+        const uint32_t h = last ? kReal : i;
+        uint32_t index = 0;
+        r = copyOne(p, slot, h, last ? f.real : f.generated[i], last ? &f : nullptr, released, index);
+        if (r == VK_SUCCESS)
+        {
+            if (i)
+                std::this_thread::sleep_until(ready + std::chrono::nanoseconds((int64_t)(stepNs * i)));
+            r = showOne(p, slot, h, index, last ? realId : generatedPresentId(realId, i, f.count), realId);
+        }
         if (r != VK_SUCCESS)
         {
             presentStopped(p, r, f);
-            skipFrame(p, f, false);
+            skipFrame(p, f, released);
             return;
         }
-        std::this_thread::sleep_until(ready + std::chrono::nanoseconds((int64_t)(stepNs * (i + 1))));
-    }
-    r = presentOne(p, slot, kReal, f.real, realId, realId, &f, released);
-    if (r != VK_SUCCESS)
-    {
-        presentStopped(p, r, f);
-        skipFrame(p, f, released);
-        return;
     }
     framePresented(p);
 }
