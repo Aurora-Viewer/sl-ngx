@@ -88,6 +88,8 @@ struct Device
     bool imagesAfterFirst = true; // (false: one image, then none)
     bool presentBlocks = false;  // vkQueuePresentKHR does not return
     bool holdPresentFences = false;
+    VkResult presentAnswers = VK_SUCCESS;
+    bool holdWaiter = false; // a wait for a semaphore by gHeldWaiter's thread does not return
 
     std::vector<Submit> pending;
     std::vector<VkFence> heldFences;
@@ -106,7 +108,7 @@ struct Device
 
     // what was done
     uint32_t submits = 0, acquires = 0, presents = 0, queueWaits = 0, markers = 0, swapchainsDestroyed = 0;
-    bool inPresent = false;
+    bool inPresent = false, waiterHeld = false;
     VkSwapchainKHR presentedTo = VK_NULL_HANDLE;
     std::vector<std::string> events; // "begin", "present", "end"
 
@@ -154,6 +156,7 @@ struct Device
 };
 
 std::unique_ptr<Device> dev = std::make_unique<Device>();
+thread_local bool gHeldWaiter = false; // (Device::holdWaiter)
 
 Clock::duration ns(uint64_t v)
 {
@@ -199,8 +202,15 @@ VkResult vkSignalSemaphore(VkDevice, const VkSemaphoreSignalInfo* i)
 VkResult vkWaitSemaphores(VkDevice, const VkSemaphoreWaitInfo* i, uint64_t timeout)
 {
     std::unique_lock<std::mutex> l(dev->m);
-    return dev->cv.wait_for(l, ns(timeout), [&] { return dev->timeline[i->pSemaphores[0]] >= i->pValues[0]; })
-        ? VK_SUCCESS : VK_TIMEOUT;
+    const bool reached =
+        dev->cv.wait_for(l, ns(timeout), [&] { return dev->timeline[i->pSemaphores[0]] >= i->pValues[0]; });
+    if (gHeldWaiter && dev->holdWaiter)
+    {
+        dev->waiterHeld = true;
+        dev->cv.notify_all();
+        dev->cv.wait(l, [] { return !dev->holdWaiter; });
+    }
+    return reached ? VK_SUCCESS : VK_TIMEOUT;
 }
 VkResult vkCreateFence(VkDevice, const VkFenceCreateInfo* ci, const VkAllocationCallbacks*, VkFence* out)
 {
@@ -305,6 +315,7 @@ VkResult vkQueuePresentKHR(VkQueue, const VkPresentInfoKHR* pi)
     dev->cv.wait(l, [] { return !dev->presentBlocks; });
     dev->inPresent = false;
     dev->presents++;
+    const VkResult answer = dev->presentAnswers;
     for (auto n = static_cast<const VkBaseInStructure*>(pi->pNext); n; n = n->pNext)
         if (n->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT)
         {
@@ -316,7 +327,7 @@ VkResult vkQueuePresentKHR(VkQueue, const VkPresentInfoKHR* pi)
         }
     l.unlock();
     dev->cv.notify_all();
-    return VK_SUCCESS;
+    return answer;
 }
 VkResult vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice, VkSurfaceKHR, VkSurfaceCapabilitiesKHR* c)
 {
@@ -823,13 +834,17 @@ struct Inputs
     }
 };
 
-sl::Result constants(sl::FrameToken& t, uint32_t viewport)
+sl::Result constants(sl::FrameToken& t, uint32_t viewport, bool depthInverted = false)
 {
     sl::Constants c;
     c.mvecScale = {1, 1};
-    c.depthInverted = c.motionVectorsJittered = c.reset = sl::Boolean::eFalse;
+    c.depthInverted = depthInverted ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+    c.motionVectorsJittered = c.reset = sl::Boolean::eFalse;
     return slSetConstants(c, t, sl::ViewportHandle(viewport));
 }
+
+// Corners of their own, for some of the images tagged: x, and y one more.
+std::map<sl::BufferType, uint32_t> gCorners;
 
 sl::Result tag(sl::FrameToken& t, uint32_t viewport, std::map<sl::BufferType, sl::Resource>& images)
 {
@@ -838,6 +853,8 @@ sl::Result tag(sl::FrameToken& t, uint32_t viewport, std::map<sl::BufferType, sl
     {
         sl::Extent e{};
         e.left = 3, e.top = 2, e.width = r.width - 3, e.height = r.height - 2;
+        if (auto own = gCorners.find(type); own != gCorners.end())
+            e = {own->second + 1, own->second, r.width - 100, r.height - 100};
         // (the four of every upscaler whole, so that the sizes are plain)
         if (type <= sl::kBufferTypeScalingOutputColor)
             e = {};
@@ -893,6 +910,14 @@ void frameNumbersGoBack()
     CHECK(oneFrame(sl::kFeatureDLSS, 5, 0, in) == sl::Result::eOk);
     CHECK(oneFrame(sl::kFeatureDLSS, 6, 0, in) == sl::Result::eOk);
     CHECK(ngx.evaluated.size() == 12);
+
+    // a feature made outside a frame goes by the newest constants, whatever
+    // the number of their frame
+    CHECK(constants(token(7), 0, true) == sl::Result::eOk);
+    CHECK(slAllocateResources(reinterpret_cast<sl::CommandBuffer*>(6), sl::kFeatureDLSS, sl::ViewportHandle(0)) ==
+        sl::Result::eOk);
+    CHECK((int)ngx.made.back().number(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags) &
+        NVSDK_NGX_DLSS_Feature_Flags_DepthInverted);
 }
 
 // A frame dropped because the window gives no image is dropped without a wait
@@ -977,6 +1002,33 @@ void oldSwapchainIsDestroyed(bool atTheEnd)
     }
     p.end();
     CHECK(dev->read([](Device& d) { return d.swapchains.size(); }) == 0);
+}
+// A swapchain with a present outstanding is kept over the frames after it,
+// and nothing of it once it is over.
+void oldSwapchainInUseIsKept()
+{
+    Library lib;
+    Presenter p;
+    CHECK(p.present(0) == VK_SUCCESS);
+    CHECK(p.waitStats([](auto& s) { return s.realPresented == 1; }));
+    const size_t semaphores = dev->read([](Device& d) { return d.semaphores.size(); });
+    dev->change([](Device& d) { d.holdPresentFences = true; });
+    CHECK(p.present(0) == VK_SUCCESS);
+    CHECK(p.waitStats([](auto& s) { return s.realPresented == 2; }));
+    dev->change([](Device& d) { d.holdPresentFences = true; });
+    slngxPresenterResize(p.p, 800, 600);
+    for (uint64_t n = 3; n <= 4; n++) // the second looks at what was left
+    {
+        CHECK(p.present(0) == VK_SUCCESS);
+        CHECK(p.waitStats([&](auto& s) { return s.realPresented == n; }));
+        CHECK(dev->read([](Device& d) { return d.swapchainsDestroyed; }) == 0);
+    }
+    CHECK(p.stats().swapchainsMade == 2);
+    dev->change([](Device& d) { d.holdPresentFences = false; });
+    CHECK(p.present(0) == VK_SUCCESS);
+    CHECK(p.waitStats([](auto& s) { return s.realPresented == 5; }));
+    CHECK(dev->read([](Device& d) { return d.swapchainsDestroyed; }) == 1);
+    CHECK(dev->read([](Device& d) { return d.semaphores.size(); }) == semaphores);
 }
 // A swapchain whose own presents are over goes, whatever an older one waits for.
 void oldSwapchainWaitsForItsOwn()
@@ -1078,6 +1130,35 @@ void endWaitsForTheMarker()
     CHECK(dev->read([](Device& d) { return d.markers; }) > 0);
 }
 
+// Neither the end of a presenter nor of one left on a replaced device frees
+// it under a call that is still on it.
+void endWaitsForASleep(bool replaced)
+{
+    Library lib;
+    Presenter p;
+    auto sleep = feature<PFun_slReflexSleep>(sl::kFeatureReflex, "slReflexSleep");
+    auto set = feature<PFun_slReflexSetOptions>(sl::kFeatureReflex, "slReflexSetOptions");
+    sl::ReflexOptions o;
+    o.mode = sl::ReflexMode::eLowLatency;
+    CHECK(set(o) == sl::Result::eOk);
+    CHECK(p.present(0) == VK_SUCCESS);
+    CHECK(p.waitStats([](auto& s) { return s.realPresented == 1; }));
+    dev->change([](Device& d) { d.holdWaiter = true; });
+    sl::FrameToken& t = token(2);
+    std::thread sleeper([&] {
+        gHeldWaiter = true;
+        sleep(t);
+    });
+    CHECK(dev->waitFor([](Device& d) { return d.waiterHeld; }));
+    if (replaced)
+        CHECK(setDevice(1));
+    CHECK(!returnsWithin(300ms, [&] { p.end(); }, [] { dev->change([](Device& d) { d.holdWaiter = false; }); }));
+    dev->change([](Device& d) { d.holdWaiter = false; });
+    sleeper.join();
+}
+void endWaitsForASleepUnderWay() { endWaitsForASleep(false); }
+void replacedEndWaitsForASleep() { endWaitsForASleep(true); }
+
 #ifdef SLNGX_PRESENT_HOOK_VERSION
 
 struct Hook
@@ -1153,6 +1234,17 @@ void hookGoesAroundEachPresent()
     CHECK(p.present(0) == VK_SUCCESS);
     CHECK(p.waitStats([](auto& s) { return s.realPresented == 6; }));
     CHECK(h.begun == 13);
+    // a present that fails has its `end` too, and is told what it was
+    CHECK(slngxPresenterSetPresentHook(p.p, &hook) == VK_SUCCESS);
+    dev->change([](Device& d) { d.presentAnswers = VK_ERROR_OUT_OF_DATE_KHR; });
+    CHECK(p.present(0) == VK_SUCCESS);
+    CHECK(p.releasedUpTo(p.frame));
+    for (int i = 0; i < 1000 && h.ended < 14; i++)
+        std::this_thread::sleep_for(1ms);
+    dev->change([](Device& d) { d.presentAnswers = VK_SUCCESS; });
+    CHECK(slngxPresenterPause(p.p) == VK_SUCCESS); // (`last` is the presenter's thread's)
+    CHECK(h.ended == 14 && h.begun == 14 && h.last == VK_ERROR_OUT_OF_DATE_KHR);
+    slngxPresenterResume(p.p);
     SlngxPresentHook half = hook;
     half.end = nullptr;
     CHECK(slngxPresenterSetPresentHook(p.p, &half) == VK_ERROR_INITIALIZATION_FAILED);
@@ -1198,13 +1290,38 @@ void presentModes()
     CHECK(slngxPresenterSetPresentMode(p.p, VK_PRESENT_MODE_FIFO_KHR, nullptr) == VK_SUCCESS);
     frame(0);
     CHECK(p.stats().swapchainsMade == 3);
+    // (what the surface offers is asked as a swapchain is made)
     dev->change([](Device& d) { d.modes = {VK_PRESENT_MODE_FIFO_KHR}; });
+    slngxPresenterResize(p.p, 800, 600);
+    frame(0);
     CHECK(slngxPresenterSetPresentMode(p.p, VK_PRESENT_MODE_IMMEDIATE_KHR, &used) == VK_SUCCESS);
     CHECK(used == VK_PRESENT_MODE_FIFO_KHR);
     frame(0);
     CHECK(shownIn() == VK_PRESENT_MODE_FIFO_KHR);
     CHECK(slngxPresenterSetPresentMode(p.p, VK_PRESENT_MODE_SHARED_DEMAND_REFRESH_KHR, &used) ==
         VK_ERROR_INITIALIZATION_FAILED);
+}
+
+// The order of an application that turns frame generation off: a frame with a
+// generated one is still under way as the mode is asked for. That one is shown
+// in FIFO, the next in what was asked for, and one swapchain is made for it.
+void modeAskedForBehindAGeneratedFrame()
+{
+    Library lib;
+    Presenter p;
+    CHECK(p.present(1) == VK_SUCCESS);
+    CHECK(p.waitStats([](auto& s) { return s.realPresented == 1; }));
+    CHECK(p.present(1, false) == VK_SUCCESS); // taken up, its GPU work not over
+    CHECK(p.present(1, false) == VK_SUCCESS); // waits behind it
+    VkPresentModeKHR used{};
+    CHECK(slngxPresenterSetPresentMode(p.p, VK_PRESENT_MODE_MAILBOX_KHR, &used) == VK_SUCCESS);
+    CHECK(used == VK_PRESENT_MODE_MAILBOX_KHR);
+    dev->change([&](Device& d) { d.timeline[p.ready] = 3; });
+    CHECK(p.waitStats([](auto& s) { return s.realPresented == 3; }));
+    CHECK(modeInUse(p) == VK_PRESENT_MODE_FIFO_KHR && p.stats().swapchainsMade == 1);
+    CHECK(p.present(0) == VK_SUCCESS);
+    CHECK(p.waitStats([](auto& s) { return s.realPresented == 4; }));
+    CHECK(modeInUse(p) == VK_PRESENT_MODE_MAILBOX_KHR && p.stats().swapchainsMade == 2);
 }
 
 // A mode asked for while the presenter makes a swapchain: a generated frame is
@@ -1289,7 +1406,7 @@ void furtherInputs()
     for (auto& [type, name] : rr)
         in.images.emplace(type, image(200 + type, 640, 360, VK_FORMAT_R16_SFLOAT));
     CHECK(oneFrame(sl::kFeatureDLSS_RR, 2, 0, in) == sl::Result::eOk);
-    const Call& c = ngx.evaluated.back();
+    const Call c = ngx.evaluated.back();
     for (auto& [type, name] : rr)
         if (c.image(name) != native(200 + type))
         {
@@ -1302,16 +1419,40 @@ void furtherInputs()
     CHECK(c.number(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_SubrectBase_Y) == 2);
     CHECK(c.image(NVSDK_NGX_Parameter_Color) == native(1));
     CHECK(noImageLeft());
+    // each its own corner
+    const std::string bias = NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask;
+    for (auto& [type, name] : rr)
+        gCorners[type] = type;
+    CHECK(oneFrame(sl::kFeatureDLSS_RR, 3, 0, in) == sl::Result::eOk);
+    gCorners.clear();
+    int corners = 0;
+    for (auto& [type, name] : rr)
+    {
+        std::string x = std::string(name) + ".Subrect.Base.X", y = std::string(name) + ".Subrect.Base.Y";
+        if (name == bias)
+            x = NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_SubrectBase_X,
+            y = NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_SubrectBase_Y;
+        const Call& own = ngx.evaluated.back();
+        if (!own.has(x.c_str()))
+            continue; // (NGX takes none for three of them)
+        corners++;
+        if (own.number(x.c_str()) != type || own.number(y.c_str()) != type + 1)
+        {
+            std::printf("  %s: another's corner\n", name);
+            gFailed++;
+        }
+    }
+    CHECK(corners == 9);
     CHECK(said("Ray Reconstruction's further inputs: current colour bias, transparency layer"));
 
-    CHECK(oneFrame(sl::kFeatureDLSS, 3, 0, in) == sl::Result::eOk);
+    CHECK(oneFrame(sl::kFeatureDLSS, 4, 0, in) == sl::Result::eOk);
     CHECK(ngx.evaluated.back().image(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask) == native(229));
     CHECK(!ngx.evaluated.back().image("DLSS.TransparencyLayer"));
     CHECK(noImageLeft());
 
     in.images.emplace(sl::kBufferTypeUIColorAndAlpha, image(223, 1280, 720, VK_FORMAT_R8G8B8A8_UNORM));
     in.images.emplace(sl::kBufferTypeUIAlpha, image(269, 1280, 720, VK_FORMAT_R8_UNORM));
-    CHECK(oneFrame(sl::kFeatureDLSS_G, 4, 0, in) == sl::Result::eOk);
+    CHECK(oneFrame(sl::kFeatureDLSS_G, 5, 0, in) == sl::Result::eOk);
     CHECK(ngx.evaluated.back().image(NVSDK_NGX_DLSSG_Parameter_UI) == native(223));
     CHECK(ngx.evaluated.back().image(NVSDK_NGX_DLSSG_Parameter_UIAlpha) == native(269));
     CHECK(ngx.evaluated.back().image(NVSDK_NGX_DLSSG_Parameter_HUDLess)); // NGX wants it beside them
@@ -1443,6 +1584,23 @@ void numberChangedWithinASet()
     CHECK(ngx.made.size() == 2);
 }
 
+// Numbers are a device's features': none is left on the next one.
+void numbersGoWithTheDevice()
+{
+    Library lib;
+    options(0);
+    Inputs in;
+    CHECK(setNumber(0, sl::kFeatureDLSS_G, kLite, SLNGX_NUMBER_UINT, 1, true) == VK_SUCCESS);
+    CHECK(oneFrame(sl::kFeatureDLSS_G, 1, 0, in) == sl::Result::eOk);
+    CHECK(ngx.evaluated.back().number(kLite) == 1 && ngx.objects.size() == 2);
+    CHECK(setDevice(1));
+    options(0);
+    CHECK(oneFrame(sl::kFeatureDLSS_G, 2, 0, in) == sl::Result::eOk);
+    CHECK(!ngx.evaluated.back().has(kLite) && !ngx.made.back().has(kLite));
+    // (the old device may be lost: what was NGX's there is left, with no call)
+    CHECK(ngx.objects.size() == 3);
+}
+
 // What NGX says itself is not set, and what goes wrong is told.
 void numbersRefused()
 {
@@ -1488,19 +1646,24 @@ const Test kTests[] = {
     {"a dropped frame keeps its slot", droppedFrameKeepsItsSlot},
     {"an old swapchain destroyed later", oldSwapchainDestroyedLater},
     {"an old swapchain destroyed at the end", oldSwapchainDestroyedAtTheEnd},
+    {"an old swapchain in use is kept", oldSwapchainInUseIsKept},
     {"an old swapchain waits for its own presents", oldSwapchainWaitsForItsOwn},
     {"a marker that waits holds up no other call", markerHoldsUpNoOtherCall},
     {"the end waits for calls under way", endWaitsForTheMarker},
+    {"the end waits for a sleep under way", endWaitsForASleepUnderWay},
+    {"a replaced device's end waits for a sleep", replacedEndWaitsForASleep},
 #ifdef SLNGX_PRESENT_HOOK_VERSION
     {"the present hook", hookGoesAroundEachPresent},
     {"present modes", presentModes},
     {"a mode asked for meanwhile", modeAskedForMeanwhile},
+    {"a mode asked for behind a generated frame", modeAskedForBehindAGeneratedFrame},
 #endif
 #ifdef SLNGX_NUMBER_VERSION
     {"further inputs", furtherInputs},
     {"no numbers, nothing new", noNumbersNothingNew},
     {"numbers reach their feature", numbersReachTheirFeature},
     {"a number changed within a set", numberChangedWithinASet},
+    {"numbers go with the device", numbersGoWithTheDevice},
     {"numbers refused", numbersRefused},
 #endif
 };

@@ -330,10 +330,11 @@ VkResult slngxPresenterSetPresentHook(SlngxPresenter* presenter, const SlngxPres
 // do not hold the rendered frames to the display's refresh, nor has the
 // application's gate (slngxPresenterSetGate) anything to say then, since
 // their presents do not wait for the one before. `used`, which may be null,
-// gets the mode the next frame's swapchain is made with: `wanted`, or FIFO
-// where the surface does not offer it. The first frame handed over with
-// generated ones takes the presenter back to FIFO, where it stays until this
-// is called again. From any thread, but not during slngxPresenterDestroy.
+// gets the mode the next frame handed over is shown in: `wanted`, or FIFO
+// where the surface did not offer it as the last swapchain was made. The
+// first frame handed over with generated ones takes the presenter back to
+// FIFO, where it stays until this is called again; one handed over before
+// this call is still shown in FIFO. From any thread, but not during slngxPresenterDestroy.
 // VK_ERROR_INITIALIZATION_FAILED: a null presenter, or a mode that is not
 // FIFO, FIFO_RELAXED, MAILBOX or IMMEDIATE. VK_ERROR_DEVICE_LOST: the
 // presenter was ended.

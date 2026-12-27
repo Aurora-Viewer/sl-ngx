@@ -113,8 +113,8 @@ as Streamline does: `kBufferTypeSpecularHitDistance`, how far the
 reflected rays went, and `kBufferTypeResponsivityMask`, how far each pixel
 should follow the new frame over the history (NVIDIA's guide has it for
 preset F). Without them nothing changes; the log says which are tagged,
-once per change. The other inputs NGX takes and Streamline has a tag for are
-handed on too, where the application gives them: for Ray Reconstruction
+once per change. These further inputs are handed on too, where the
+application gives them: for Ray Reconstruction
 `kBufferTypeBiasCurrentColorHint`, `kBufferTypeTransparencyLayer` and its
 `Opacity`, `kBufferTypeColorBeforeTransparency`,
 `kBufferTypeScreenSpaceSubsurfaceScatteringGuide` with the colour before and
@@ -122,9 +122,12 @@ after it, `kBufferTypeDepthOfFieldGuide`, `kBufferTypeDisocclusionMask`,
 `kBufferTypeSpecularMotionVectors`, `kBufferTypeParticleHint` and
 `kBufferTypeAnimatedTextureHint`; for DLSS `kBufferTypeBiasCurrentColorHint`;
 for Frame Generation `kBufferTypeUIColorAndAlpha` and `kBufferTypeUIAlpha`.
-NVIDIA's guides say what each should hold. Not handed on: the transparency
-layer's own motion, for which Streamline has no tag, and
-`kBufferTypeBidirectionalDistortionField`.
+NVIDIA's guides and headers say what each should hold. Not handed on, though
+NGX has a place for them: the transparency layer's own motion, for which
+Streamline has no tag; `kBufferTypeBidirectionalDistortionField`; and most of
+what NVIDIA's header marks as for research only, such as the alpha channels
+apart, the colour before and after particles, fog, refraction and depth of
+field, the reflected albedo, the diffuse hit distance and the ray directions.
 
 Differences from Streamline:
 

@@ -255,9 +255,12 @@ struct SlngxPresenter
     bool busy = false, paused = false, stop = false, lost = false, remake = false;
     VkResult failed = VK_SUCCESS;  // an error the presenter cannot go on after
     uint32_t wantW = 0, wantH = 0;
-    // the present mode the next swapchain is made with, one the surface
-    // offers, and this one's (written by the presenter's thread)
+    // the present mode asked for, one the surface offers, and this
+    // swapchain's (written by the presenter's thread)
     VkPresentModeKHR wantMode = VK_PRESENT_MODE_FIFO_KHR, mode = VK_PRESENT_MODE_FIFO_KHR;
+    // those the surface offered as the last swapchain was made: it is asked
+    // on the thread that makes them alone, which needs the surface to itself
+    std::vector<VkPresentModeKHR> modes;
     // the frame at hand has generated ones: its swapchain is FIFO, whatever
     // is asked for meanwhile (presenter's thread)
     bool generating = false;
@@ -570,19 +573,23 @@ VkCompositeAlphaFlagBitsKHR compositeAlpha(VkCompositeAlphaFlagsKHR supported)
     return VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
 }
 
-// The mode, or FIFO, which every surface has, where the surface does not
-// offer it.
-VkPresentModeKHR offered(const SlngxPresenter* p, VkPresentModeKHR wanted)
+// The modes the surface offers now. On the thread that makes the swapchain.
+std::vector<VkPresentModeKHR> surfaceModes(const SlngxPresenter* p)
 {
-    if (wanted == VK_PRESENT_MODE_FIFO_KHR)
-        return wanted;
     uint32_t n = 0;
     vkGetPhysicalDeviceSurfacePresentModesKHR(p->pd, p->desc.surface, &n, nullptr);
     std::vector<VkPresentModeKHR> modes(n);
     if (vkGetPhysicalDeviceSurfacePresentModesKHR(p->pd, p->desc.surface, &n, modes.data()) < VK_SUCCESS)
         n = 0;
     modes.resize(n);
-    return std::find(modes.begin(), modes.end(), wanted) == modes.end() ? VK_PRESENT_MODE_FIFO_KHR : wanted;
+    return modes;
+}
+
+// The mode, or FIFO, which every surface has, where the surface does not
+// offer it (SlngxPresenter::modes: under m).
+VkPresentModeKHR offered(const SlngxPresenter* p, VkPresentModeKHR wanted)
+{
+    return std::find(p->modes.begin(), p->modes.end(), wanted) == p->modes.end() ? VK_PRESENT_MODE_FIFO_KHR : wanted;
 }
 
 // Whether a present waits for the one before it to be shown, so that the
@@ -695,7 +702,12 @@ VkResult makeSwapchain(SlngxPresenter* p)
     // (process): the only mode where every present reaches the display in
     // order without tearing; the thread's waits space a frame's presents
     const VkPresentModeKHR wanted = mode;
-    ci.presentMode = mode = offered(p, mode);
+    std::vector<VkPresentModeKHR> modes = surfaceModes(p);
+    {
+        std::lock_guard<std::mutex> l(p->m);
+        p->modes.swap(modes);
+        ci.presentMode = mode = offered(p, mode);
+    }
     ci.clipped = VK_TRUE;
     VkSwapchainKHR sc = VK_NULL_HANDLE;
     {
@@ -846,7 +858,7 @@ void countShown(SlngxPresenter* p)
         // the swapchain is externally synchronised here too, and its
         // timing state is the presenter thread's and this caller's both
         std::lock_guard<std::mutex> l(p->swapLock);
-        if (!p->swapchain || !p->swapTiming || !p->timingPending)
+        if (!p->swapchain || p->left || !p->swapTiming || !p->timingPending)
             return;
         uint32_t complete = 0;
         for (int round = 0; round < 4; round++)
@@ -1612,13 +1624,11 @@ void process(SlngxPresenter* p, const Frame& f)
         // a rendered frame alone counts as one with a generated one)
         stepNs = std::min(p->intervalAvgNs, 100e6) / (std::max(f.count, 1u) + 1);
         p->stats.presentHalfMs = (float)(stepNs / 1e6);
-        // every generated frame has to be shown, in its turn: FIFO from the
-        // first on, until the application chooses again
+        // every generated frame has to be shown, in its turn: FIFO, whatever
+        // was asked for since it was handed over (handOver). What was asked
+        // for goes for the frames without
         p->generating = f.count > 0;
-        if (p->generating)
-            p->wantMode = VK_PRESENT_MODE_FIFO_KHR;
-        // (a mode asked for while a swapchain was made is seen here too)
-        remake = p->remake || p->mode != p->wantMode;
+        remake = p->remake || p->mode != (p->generating ? VK_PRESENT_MODE_FIFO_KHR : p->wantMode);
         paceGate(p, std::chrono::duration<double, std::milli>(ready - taken).count());
     }
     // reports of earlier presents first: they free timing queue slots
@@ -2358,6 +2368,9 @@ VkResult handOver(SlngxPresenter* p, const Frame& f, uint64_t timeoutNs)
         return r;
     p->queued.push_back(f);
     p->queuedAt = Clock::now();
+    // FIFO from the first generated frame on, until the application chooses again
+    if (f.count)
+        p->wantMode = VK_PRESENT_MODE_FIFO_KHR;
     p->stats.framesAccepted++;
     l.unlock();
     p->cv.notify_all();
@@ -2541,12 +2554,10 @@ SL_NGX_EXPORT VkResult slngxPresenterSetPresentMode(SlngxPresenter* p, VkPresent
     const Use use(p);
     if (!use)
         return VK_ERROR_DEVICE_LOST;
-    const VkPresentModeKHR mode = offered(p, wanted);
-    if (used)
-        *used = mode;
     std::lock_guard<std::mutex> l(p->m);
-    p->wantMode = mode;
-    p->remake |= p->mode != mode;
+    p->wantMode = offered(p, wanted); // (the next frame's: process)
+    if (used)
+        *used = p->wantMode;
     return VK_SUCCESS;
 }
 
@@ -2596,14 +2607,15 @@ SL_NGX_EXPORT VkResult slngxPresenterGetStats(SlngxPresenter* p, SlngxPresenterS
 {
     if (!p || !out || out->version != SLNGX_PRESENTER_VERSION)
         return VK_ERROR_INITIALIZATION_FAILED;
-    if (!live(p))
+    const Use use(p);
+    if (!use)
         return VK_ERROR_DEVICE_LOST;
     uint32_t reports = 0;
 #if SLNGX_HAVE_LL2
     if (p->lowLatency && p->getTimings)
     {
         std::lock_guard<std::mutex> s(p->swapLock);
-        if (p->swapchain)
+        if (p->swapchain && !p->left)
         {
             VkGetLatencyMarkerInfoNV info{VK_STRUCTURE_TYPE_GET_LATENCY_MARKER_INFO_NV};
             p->getTimings(p->dev, p->swapchain, &info); // the count alone
