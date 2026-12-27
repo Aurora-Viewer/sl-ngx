@@ -1331,26 +1331,37 @@ void skipFrame(SlngxPresenter* p, const Frame& f, bool releaseSubmitted)
     p->promptFrames = 0;
 }
 
-// The same for a frame none of which was submitted, without a wait for the
-// queue, which may be stuck: the release is a submit of its own there, so
-// the GPU signals it after the frames before, and not before it is done
-// with them. Where that submit fails the presenter stops, the frame
-// unreleased (drain's rule).
-void dropFrame(SlngxPresenter* p, const Frame& f)
+// The same for a frame given up on a wait, without one for the queue, which
+// may be stuck: the release is a submit of its own there, so the GPU signals
+// it after the frames before, and not before it is done with them. Where that
+// submit fails the presenter stops, the frame unreleased (drain's rule).
+// `begun`: the frame's slot, where some of its copies were submitted: its
+// fence goes with the release, so that the slot is not used again before
+// they are done.
+void dropFrame(SlngxPresenter* p, const Frame& f, const Slot* begun = nullptr)
 {
-    if (f.released)
+    bool lost;
+    {
+        std::lock_guard<std::mutex> l(p->m);
+        lost = p->lost; // nothing can be released on a lost device
+    }
+    VkResult r = begun && !lost ? vkResetFences(p->dev, 1, &begun->fence) : VK_SUCCESS;
+    if (r == VK_SUCCESS && !lost && (f.released || begun))
     {
         VkTimelineSemaphoreSubmitInfo ts{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
         ts.signalSemaphoreValueCount = 1;
         ts.pSignalSemaphoreValues = &f.releasedValue;
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.pNext = &ts;
-        si.signalSemaphoreCount = 1;
-        si.pSignalSemaphores = &f.released;
-        const VkResult r = vkQueueSubmit(p->queue, 1, &si, VK_NULL_HANDLE);
-        if (r != VK_SUCCESS)
-            stopOnError(p, r, f);
+        if (f.released)
+        {
+            si.pNext = &ts;
+            si.signalSemaphoreCount = 1;
+            si.pSignalSemaphores = &f.released;
+        }
+        r = vkQueueSubmit(p->queue, 1, &si, begun ? begun->fence : VK_NULL_HANDLE);
     }
+    if (r != VK_SUCCESS)
+        stopOnError(p, r, f);
     std::lock_guard<std::mutex> l(p->m);
     p->stats.framesSkipped++;
     p->promptFrames = 0;
@@ -1528,7 +1539,12 @@ void process(SlngxPresenter* p, const Frame& f)
         if (r != VK_SUCCESS)
         {
             presentStopped(p, r, f);
-            skipFrame(p, f, released);
+            // the window took no image: its queue may be stuck behind the
+            // same window, and is not waited for
+            if (r == VK_TIMEOUT && !released)
+                dropFrame(p, f, i ? &p->slots[slot] : nullptr);
+            else
+                skipFrame(p, f, released);
             return;
         }
     }

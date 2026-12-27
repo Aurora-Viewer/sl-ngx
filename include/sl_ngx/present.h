@@ -234,7 +234,8 @@ typedef enum SlngxWindowWait
     SLNGX_WINDOW_WAIT_PRESENTED = 1, // an earlier present's fence (SLNGX_DEVICE_SWAPCHAIN_MAINTENANCE1)
     SLNGX_WINDOW_WAIT_IMAGE = 2,     // a swapchain image
     SLNGX_WINDOW_WAIT_PRESENT = 3,   // vkQueuePresentKHR to return: not given up for a newer frame
-    SLNGX_WINDOW_WAIT_QUEUE = 4,     // the presenter's queue, to release a frame it drops: nor this one
+    SLNGX_WINDOW_WAIT_QUEUE = 4,     // the presenter's queue, to release a frame it cannot show (the window
+                                     // minimised, the presenter stopped): nor this one
     SLNGX_WINDOW_WAIT_SHOWN = 5      // the last frame to be shown, as the application's gate says
                                      // (slngxPresenterSetGate; its waits of 1 s are in framesDropped alone)
 } SlngxWindowWait;
@@ -251,9 +252,9 @@ typedef struct SlngxPresenterWindow
     uint64_t presentedTimeouts;
 } SlngxPresenterWindow;
 
-// Cheap enough for every frame. It waits for no window, only for a Reflex or
-// PCL call under way on another thread, which a vkQueuePresentKHR that blocks
-// can hold up. From any thread, but not during slngxPresenterDestroy.
+// Cheap enough for every frame. It waits for no window, and for no Reflex or
+// PCL call that a vkQueuePresentKHR holds up on another thread. From any
+// thread, but not during slngxPresenterDestroy.
 // VK_ERROR_INITIALIZATION_FAILED: a null argument or another version.
 // VK_ERROR_DEVICE_LOST: the presenter was ended.
 VkResult slngxPresenterGetWindow(SlngxPresenter* presenter, SlngxPresenterWindow* window);
