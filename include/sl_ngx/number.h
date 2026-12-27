@@ -51,7 +51,7 @@ typedef struct SlngxNgxNumber
 // VK_ERROR_INITIALIZATION_FAILED: a null argument, another version, no name,
 // or an unknown feature or type. VK_ERROR_NOT_PERMITTED_KHR: a name that is
 // NGX's own to say, such as what the card can do or how many frames it may
-// generate: these are read, not set. VK_ERROR_DEVICE_LOST: no device yet
+// generate, which are read, not set, or what slngxSetGeneratedFrame sets. VK_ERROR_DEVICE_LOST: no device yet
 // (slSetVulkanInfo), or NGX did not start on it. Any other: NGX gave no
 // parameters to write to, and the number is not set.
 VkResult slngxSetNgxNumber(uint32_t viewport, const SlngxNgxNumber* number);

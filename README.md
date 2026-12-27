@@ -165,7 +165,7 @@ Differences from Streamline:
   `slngxSetNgxNumber` (`include/sl_ngx/number.h`), for one viewport's DLSS,
   Ray Reconstruction or Frame Generation, by the name NVIDIA's headers give
   it. What NGX says itself (what the card can do, how many frames it may
-  generate) is refused. None is set unless the application does.
+  generate) is refused, and so is what `slngxSetGeneratedFrame` sets. None is set unless the application does.
 - **Failures in a row.** A failure that repeats each frame (a feature NGX
   will not make, an evaluate it refuses, a missing tag, the optimal
   settings refused) is logged at the first and then once in 600 of the
@@ -206,8 +206,8 @@ Differences from Streamline:
   present, and it then never enters one that would block. An application
   with something that must not run beside a `vkQueuePresentKHR` hands it a
   hook around each present (`slngxPresenterSetPresentHook`). One that uses
-  the presenter for Reflex alone may choose Mailbox or Immediate instead of
-  FIFO (`slngxPresenterSetPresentMode`): the first generated frame takes it
+  the presenter for Reflex alone may choose Mailbox, Immediate or relaxed
+  FIFO instead of FIFO (`slngxPresenterSetPresentMode`): the first generated frame takes it
   back to FIFO. A frame whose `ready`
   is a second late, or whose copy needs a slot the GPU has kept for a second,
   is dropped too, and released by the GPU after the frames before it: the
