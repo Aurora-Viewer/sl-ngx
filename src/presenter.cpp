@@ -51,7 +51,7 @@
 #endif
 
 #ifdef _WIN32
-#define SL_NGX_EXPORT __declspec(dllexport)
+#define SL_NGX_EXPORT // exports.def names them: MSVC takes no dllexport the headers' declarations lack
 #else
 #define SL_NGX_EXPORT __attribute__((visibility("default")))
 #endif
@@ -148,6 +148,7 @@ struct Slot
     // that present is outstanding
     VkFence presented[kPresents]{};
     bool presentPending[kPresents]{};
+    VkSwapchainKHR presentedTo[kPresents]{}; // the swapchain it was made on
 #ifdef SLNGX_PACING_LOG
     uint64_t ids[kPresents]{}; // the present each timed copy was for
 #endif
@@ -257,6 +258,9 @@ struct SlngxPresenter
     // the present mode the next swapchain is made with, one the surface
     // offers, and this one's (written by the presenter's thread)
     VkPresentModeKHR wantMode = VK_PRESENT_MODE_FIFO_KHR, mode = VK_PRESENT_MODE_FIFO_KHR;
+    // the frame at hand has generated ones: its swapchain is FIFO, whatever
+    // is asked for meanwhile (presenter's thread)
+    bool generating = false;
     SlngxPresenterStats stats{};
     double intervalAvgNs = 0, copyAvgMs = 0;
     Clock::time_point lastReady{};
@@ -528,7 +532,8 @@ void retire(SlngxPresenter* p, VkSwapchainKHR sc, std::vector<VkSemaphore>& sems
         old.semaphores.swap(sems);
         old.sleepValue = sleepValue;
         for (uint32_t s = 0; s < kSlots; s++)
-            std::copy(std::begin(p->slots[s].presentPending), std::end(p->slots[s].presentPending), old.pending[s]);
+            for (uint32_t h = 0; h < kPresents; h++)
+                old.pending[s][h] = p->slots[s].presentPending[h] && p->slots[s].presentedTo[h] == sc;
         p->leftSwapchains.push_back(std::move(old));
         return;
     }
@@ -606,7 +611,7 @@ VkResult makeSwapchain(SlngxPresenter* p)
     {
         std::lock_guard<std::mutex> l(p->m);
         wantW = p->wantW, wantH = p->wantH;
-        mode = p->wantMode;
+        mode = p->generating ? VK_PRESENT_MODE_FIFO_KHR : p->wantMode;
         p->remake = false;
     }
     VkSurfaceCapabilitiesKHR caps{};
@@ -689,6 +694,7 @@ VkResult makeSwapchain(SlngxPresenter* p)
     // FIFO, unless the application chose otherwise and generates no frames
     // (process): the only mode where every present reaches the display in
     // order without tearing; the thread's waits space a frame's presents
+    const VkPresentModeKHR wanted = mode;
     ci.presentMode = mode = offered(p, mode);
     ci.clipped = VK_TRUE;
     VkSwapchainKHR sc = VK_NULL_HANDLE;
@@ -772,6 +778,8 @@ VkResult makeSwapchain(SlngxPresenter* p)
     p->stats.width = extent.width, p->stats.height = extent.height;
     p->stats.presentTiming = swapTiming;
     p->mode = mode;
+    if (mode != wanted && p->wantMode == wanted)
+        p->wantMode = mode; // no longer offered: not asked for at every frame
     PLOG_INFO("sl-ngx presenter: swapchain %ux%u, %u images, %s, Reflex %s, present id2 %s, present timing %s",
         extent.width, extent.height, n, modeName(mode), p->lowLatency ? "on" : "off", id2 ? "on" : "off", swapTiming ? "on" : "off");
     return VK_SUCCESS;
@@ -1384,6 +1392,7 @@ VkResult showOne(SlngxPresenter* p, uint32_t slot, uint32_t h, uint32_t index, u
     (void)markerId;
     // a present the presentation engine rejected with these is enqueued all
     // the same (VK_KHR_swapchain_maintenance1), and signals its fence
+    s.presentedTo[h] = p->swapchain;
     s.presentPending[h] = s.presented[h] &&
         (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR || r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR ||
             r == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT);
@@ -1605,12 +1614,11 @@ void process(SlngxPresenter* p, const Frame& f)
         p->stats.presentHalfMs = (float)(stepNs / 1e6);
         // every generated frame has to be shown, in its turn: FIFO from the
         // first on, until the application chooses again
-        if (f.count)
-        {
+        p->generating = f.count > 0;
+        if (p->generating)
             p->wantMode = VK_PRESENT_MODE_FIFO_KHR;
-            p->remake |= p->mode != p->wantMode;
-        }
-        remake = p->remake;
+        // (a mode asked for while a swapchain was made is seen here too)
+        remake = p->remake || p->mode != p->wantMode;
         paceGate(p, std::chrono::duration<double, std::milli>(ready - taken).count());
     }
     // reports of earlier presents first: they free timing queue slots
@@ -2221,6 +2229,21 @@ SL_NGX_EXPORT VkResult slngxPresenterCreate(const SlngxPresenterDesc* desc, Slng
     p->calibrated = devFn<PFN_vkGetCalibratedTimestampsEXT>(p->dev, "vkGetCalibratedTimestampsKHR");
     if (!p->calibrated)
         p->calibrated = devFn<PFN_vkGetCalibratedTimestampsEXT>(p->dev, "vkGetCalibratedTimestampsEXT");
+    if (p->calibrated)
+    {
+        auto domains = (PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsEXT)vkGetInstanceProcAddr(p->instance,
+            "vkGetPhysicalDeviceCalibrateableTimeDomainsKHR");
+        if (!domains)
+            domains = (PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsEXT)vkGetInstanceProcAddr(p->instance,
+                "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT");
+        VkTimeDomainEXT has[16];
+        uint32_t n = 16;
+        if (!domains || domains(p->pd, &n, has) < VK_SUCCESS)
+            n = 0;
+        if (std::count(has, has + n, VK_TIME_DOMAIN_DEVICE_EXT) == 0 ||
+            std::count(has, has + n, VK_TIME_DOMAIN_CLOCK_MONOTONIC_EXT) == 0)
+            p->calibrated = nullptr; // (Windows has another clock)
+    }
 #endif
 
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};

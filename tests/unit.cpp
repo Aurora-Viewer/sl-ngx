@@ -91,6 +91,18 @@ struct Device
 
     std::vector<Submit> pending;
     std::vector<VkFence> heldFences;
+    // called once, from within the presenter's next such call
+    std::function<void()> duringQueueWait, duringCreateSwapchain;
+    void once(std::function<void()>& f)
+    {
+        std::function<void()> now;
+        {
+            std::lock_guard<std::mutex> l(m);
+            now.swap(f);
+        }
+        if (now)
+            now();
+    }
 
     // what was done
     uint32_t submits = 0, acquires = 0, presents = 0, queueWaits = 0, markers = 0, swapchainsDestroyed = 0;
@@ -240,6 +252,7 @@ VkResult vkQueueSubmit(VkQueue, uint32_t n, const VkSubmitInfo* infos, VkFence f
 }
 VkResult vkQueueWaitIdle(VkQueue)
 {
+    dev->once(dev->duringQueueWait);
     std::unique_lock<std::mutex> l(dev->m);
     dev->queueWaits++;
     dev->cv.notify_all();
@@ -248,6 +261,7 @@ VkResult vkQueueWaitIdle(VkQueue)
 }
 VkResult vkCreateSwapchainKHR(VkDevice, const VkSwapchainCreateInfoKHR* ci, const VkAllocationCallbacks*, VkSwapchainKHR* out)
 {
+    dev->once(dev->duringCreateSwapchain);
     {
         std::lock_guard<std::mutex> l(dev->m);
         *out = dev->handle<VkSwapchainKHR>();
@@ -907,7 +921,7 @@ void droppedFrameDoesNotWaitForTheQueue(uint32_t generated)
         d.imagesAfterFirst = true;
     });
     CHECK(p.releasedUpTo(3));
-    const uint32_t before = p.stats().realPresented;
+    const uint64_t before = p.stats().realPresented;
     for (int i = 0; i < 5; i++)
         CHECK(p.present(1) == VK_SUCCESS);
     CHECK(p.waitStats([&](auto& s) { return s.realPresented >= before + 5; }));
@@ -964,6 +978,35 @@ void oldSwapchainIsDestroyed(bool atTheEnd)
     p.end();
     CHECK(dev->read([](Device& d) { return d.swapchains.size(); }) == 0);
 }
+// A swapchain whose own presents are over goes, whatever an older one waits for.
+void oldSwapchainWaitsForItsOwn()
+{
+    Library lib;
+    Presenter p;
+    dev->change([](Device& d) { d.holdPresentFences = true; });
+    CHECK(p.present(1) == VK_SUCCESS); // its two presents stay outstanding
+    CHECK(p.waitStats([](auto& s) { return s.realPresented == 1; }));
+    slngxPresenterResize(p.p, 640, 480);
+    CHECK(p.present(0) == VK_SUCCESS);
+    CHECK(p.waitStats([](auto& s) { return s.realPresented == 2; }));
+    CHECK(p.stats().swapchainsMade == 2);
+    slngxPresenterResize(p.p, 800, 600);
+    CHECK(p.present(0) == VK_SUCCESS);
+    CHECK(p.waitStats([](auto& s) { return s.realPresented == 3; }));
+    CHECK(p.stats().swapchainsMade == 3);
+    dev->change([](Device& d) {
+        CHECK(d.swapchainsDestroyed == 0 && d.heldFences.size() == 4);
+        for (size_t i = 2; i < d.heldFences.size(); i++)
+            d.fences[d.heldFences[i]] = true;
+        d.heldFences.resize(2);
+    });
+    CHECK(p.present(0) == VK_SUCCESS);
+    // (its place is the first frame's, whose present is outstanding: dropped)
+    CHECK(p.waitStats([](auto& s) { return s.framesSkipped == 1; }));
+    CHECK(dev->read([](Device& d) { return d.swapchainsDestroyed; }) == 1);
+    dev->change([](Device& d) { d.holdPresentFences = false; });
+}
+
 void oldSwapchainDestroyedLater() { oldSwapchainIsDestroyed(false); }
 void oldSwapchainDestroyedAtTheEnd() { oldSwapchainIsDestroyed(true); }
 
@@ -1164,6 +1207,40 @@ void presentModes()
         VK_ERROR_INITIALIZATION_FAILED);
 }
 
+// A mode asked for while the presenter makes a swapchain: a generated frame is
+// shown in FIFO all the same, and the frame after it goes by what was asked.
+void modeAskedForMeanwhile()
+{
+    Library lib;
+    Presenter p;
+    auto frame = [&](uint32_t generated) {
+        const uint64_t before = p.stats().realPresented;
+        CHECK(p.present(generated) == VK_SUCCESS);
+        CHECK(p.waitStats([&](auto& s) { return s.realPresented == before + 1; }));
+        return dev->read([](Device& d) { return d.swapchains[d.presentedTo]; });
+    };
+    auto ask = [&](VkPresentModeKHR m) { CHECK(slngxPresenterSetPresentMode(p.p, m, nullptr) == VK_SUCCESS); };
+    ask(VK_PRESENT_MODE_MAILBOX_KHR);
+    CHECK(frame(0) == VK_PRESENT_MODE_MAILBOX_KHR);
+    dev->change([&](Device& d) { d.duringQueueWait = [&] { ask(VK_PRESENT_MODE_MAILBOX_KHR); }; });
+    CHECK(frame(1) == VK_PRESENT_MODE_FIFO_KHR);
+    CHECK(frame(0) == VK_PRESENT_MODE_MAILBOX_KHR);
+
+    ask(VK_PRESENT_MODE_IMMEDIATE_KHR);
+    dev->change([&](Device& d) { d.duringCreateSwapchain = [&] { ask(VK_PRESENT_MODE_MAILBOX_KHR); }; });
+    CHECK(frame(0) == VK_PRESENT_MODE_IMMEDIATE_KHR);
+    CHECK(frame(0) == VK_PRESENT_MODE_MAILBOX_KHR);
+
+    // the surface no longer has the mode as the swapchain is made: FIFO, and
+    // no swapchain at every frame
+    ask(VK_PRESENT_MODE_IMMEDIATE_KHR);
+    dev->change([](Device& d) { d.modes = {VK_PRESENT_MODE_FIFO_KHR}; });
+    CHECK(frame(0) == VK_PRESENT_MODE_FIFO_KHR);
+    const auto made = p.stats().swapchainsMade;
+    frame(0), frame(0);
+    CHECK(p.stats().swapchainsMade == made);
+}
+
 #endif
 
 #ifdef SLNGX_NUMBER_VERSION
@@ -1237,6 +1314,7 @@ void furtherInputs()
     CHECK(oneFrame(sl::kFeatureDLSS_G, 4, 0, in) == sl::Result::eOk);
     CHECK(ngx.evaluated.back().image(NVSDK_NGX_DLSSG_Parameter_UI) == native(223));
     CHECK(ngx.evaluated.back().image(NVSDK_NGX_DLSSG_Parameter_UIAlpha) == native(269));
+    CHECK(ngx.evaluated.back().image(NVSDK_NGX_DLSSG_Parameter_HUDLess)); // NGX wants it beside them
     CHECK(ngx.evaluated.back().number(NVSDK_NGX_DLSSG_Parameter_UISubrectBaseX) == 3);
     CHECK(ngx.evaluated.back().number(NVSDK_NGX_DLSSG_Parameter_UISubrectWidth) == 1277);
     CHECK(noImageLeft());
@@ -1319,6 +1397,21 @@ void numbersReachTheirFeature()
     fg(0);
     CHECK(ngx.made.back().number(kLite) == 1);
 
+    // the parameters left behind go: at once where no call was made with them,
+    // else with the feature
+    CHECK(slFreeResources(sl::kFeatureDLSS_G, sl::ViewportHandle(0)) == sl::Result::eOk);
+    const size_t objects = ngx.objects.size();
+    for (int i = 0; i < 20; i++)
+    {
+        CHECK(setNumber(0, sl::kFeatureDLSS_G, kLite, SLNGX_NUMBER_UINT, 1, true) == VK_SUCCESS);
+        if (i >= 15)
+            fg(0);
+        CHECK(setNumber(0, sl::kFeatureDLSS_G, kLite, SLNGX_NUMBER_NONE, 0) == VK_SUCCESS);
+        CHECK(ngx.objects.size() == objects + (i < 15 ? 0 : i - 14));
+    }
+    CHECK(slFreeResources(sl::kFeatureDLSS_G, sl::ViewportHandle(0)) == sl::Result::eOk);
+    CHECK(ngx.objects.size() == objects);
+
     // for the upscalers too
     CHECK(setNumber(1, sl::kFeatureDLSS_RR, "DLSSD.Something", SLNGX_NUMBER_INT, -3, true) == VK_SUCCESS);
     CHECK(oneFrame(sl::kFeatureDLSS_RR, ++n, 1, in) == sl::Result::eOk);
@@ -1395,11 +1488,13 @@ const Test kTests[] = {
     {"a dropped frame keeps its slot", droppedFrameKeepsItsSlot},
     {"an old swapchain destroyed later", oldSwapchainDestroyedLater},
     {"an old swapchain destroyed at the end", oldSwapchainDestroyedAtTheEnd},
+    {"an old swapchain waits for its own presents", oldSwapchainWaitsForItsOwn},
     {"a marker that waits holds up no other call", markerHoldsUpNoOtherCall},
     {"the end waits for calls under way", endWaitsForTheMarker},
 #ifdef SLNGX_PRESENT_HOOK_VERSION
     {"the present hook", hookGoesAroundEachPresent},
     {"present modes", presentModes},
+    {"a mode asked for meanwhile", modeAskedForMeanwhile},
 #endif
 #ifdef SLNGX_NUMBER_VERSION
     {"further inputs", furtherInputs},

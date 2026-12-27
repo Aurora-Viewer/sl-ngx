@@ -381,7 +381,7 @@ static int frameGeneration(VkQueue queue, uint32_t family, bool free = true, int
             };
             if (frame == 0)
             {
-                for (const char* own : {"DLSSG.MultiFrameCountMax", "FrameInterpolation.Available"})
+                for (const char* own : {"DLSSG.MultiFrameCountMax", "FrameGeneration.Available"})
                     if (set(own, SLNGX_NUMBER_UINT, 0, 5) != VK_ERROR_NOT_PERMITTED_KHR)
                         bad++;
                 if (set(lite, SLNGX_NUMBER_UINT, 1, 1) != VK_SUCCESS)

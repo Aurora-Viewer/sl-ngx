@@ -29,6 +29,7 @@
 #include <nvsdk_ngx_helpers_dlssg_vk.h>
 
 #ifdef _WIN32
+#define NOMINMAX
 #include <windows.h>
 #else
 #include <dlfcn.h>
@@ -47,7 +48,7 @@
 #include <vector>
 
 #ifdef _WIN32
-#define SL_NGX_EXPORT __declspec(dllexport)
+#define SL_NGX_EXPORT // exports.def names them: MSVC takes no dllexport the headers' declarations lack
 #else
 #define SL_NGX_EXPORT __attribute__((visibility("default")))
 #endif
@@ -177,6 +178,10 @@ struct Numbers
     // shared ones would hand them to every other, and NGX has no way to take
     // a name out of an object again
     NVSDK_NGX_Parameter* params = nullptr;
+    bool used = false; // a call was made with `params`
+    // the ones before, which a feature made with them may still hold:
+    // destroyed once the application frees the feature
+    std::vector<NVSDK_NGX_Parameter*> spent;
 };
 
 // A feature replaced by another: released once the GPU is done with it.
@@ -225,8 +230,6 @@ struct State
     // by viewport and feature: none, mostly
     std::map<std::pair<uint32_t, sl::Feature>, Numbers> numbers;
     uint32_t numberChanges = 0; // Numbers::revision's count
-    // parameters a feature made with them may still hold: destroyed with NGX
-    std::vector<NVSDK_NGX_Parameter*> spentParams;
     std::vector<Retired> retired;
     // the events of features released, destroyed only with the device idle
     // (stopNgx): the command buffer that sets one may still run after it is
@@ -471,6 +474,14 @@ void retire(VkCommandBuffer cmd, const Viewport& vp, sl::Feature feature, NVSDK_
     g.retired.push_back(r);
 }
 
+void destroyParams(const Numbers& n)
+{
+    for (auto* p : n.spent)
+        NVSDK_NGX_VULKAN_DestroyParameters(p);
+    if (n.params)
+        NVSDK_NGX_VULKAN_DestroyParameters(n.params);
+}
+
 void stopNgx()
 {
     if (!g.started)
@@ -493,12 +504,8 @@ void stopNgx()
         events->clear();
     }
     for (auto& [of, n] : g.numbers)
-        if (n.params)
-            g.spentParams.push_back(n.params);
+        destroyParams(n);
     g.numbers.clear();
-    for (auto* p : g.spentParams)
-        NVSDK_NGX_VULKAN_DestroyParameters(p);
-    g.spentParams.clear();
     if (g.params)
         NVSDK_NGX_VULKAN_DestroyParameters(g.params);
     g.params = nullptr;
@@ -525,7 +532,6 @@ void abandonNgx()
     g.events.clear();
     g.eventsUnset.clear();
     g.numbers.clear();
-    g.spentParams.clear();
     g.params = nullptr;
     g.optimal.clear();
     g.dlssOptimalFailures = g.rrOptimalFailures = Failures{};
@@ -583,10 +589,11 @@ Numbers* numbersOf(const Viewport& vp, sl::Feature feature)
 
 // What a feature's calls are made with: its own parameters, with its numbers
 // written, or the shared ones.
-NVSDK_NGX_Parameter* paramsFor(const Numbers* numbers)
+NVSDK_NGX_Parameter* paramsFor(Numbers* numbers)
 {
     if (!numbers || numbers->set.empty())
         return g.params;
+    numbers->used = true;
     for (auto& [name, n] : numbers->set)
     {
         if (n.type == SLNGX_NUMBER_UINT)
@@ -708,9 +715,15 @@ VkResult setNumber(uint32_t viewport, const SlngxNgxNumber& number)
     Number n;
     n.type = number.type;
     n.atCreate = number.atCreate != 0;
-    n.value.u = number.value.u; // (the union's bits)
+    if (n.type == SLNGX_NUMBER_FLOAT)
+        n.value.f = number.value.f;
+    else if (n.type == SLNGX_NUMBER_INT)
+        n.value.i = number.value.i;
+    else if (n.type == SLNGX_NUMBER_UINT)
+        n.value.u = number.value.u;
     const Number before = known ? numbers.set[name] : Number{};
-    if (known && before.type == n.type && before.atCreate == n.atCreate && before.value.u == n.value.u)
+    if (known && before.type == n.type && before.atCreate == n.atCreate &&
+        std::memcmp(&before.value, &n.value, sizeof n.value) == 0)
         return VK_SUCCESS;
     if (n.type == SLNGX_NUMBER_NONE)
     {
@@ -723,8 +736,12 @@ VkResult setNumber(uint32_t viewport, const SlngxNgxNumber& number)
             numbers.set[name] = before;
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
-        g.spentParams.push_back(numbers.params);
+        if (numbers.used)
+            numbers.spent.push_back(numbers.params);
+        else
+            NVSDK_NGX_VULKAN_DestroyParameters(numbers.params);
         numbers.params = next;
+        numbers.used = false;
     }
     else
         numbers.set[name] = n;
@@ -1411,9 +1428,12 @@ Result evaluateFg(VkCommandBuffer cmd, Viewport& vp, const sl::Constants& c, con
     NVSDK_NGX_Resource_VK outRes = ngxImage(out->resource, true);
     NVSDK_NGX_Resource_VK depthRes = ngxImage(depth->resource, false);
     NVSDK_NGX_Resource_VK mvecRes = ngxImage(mvec->resource, false);
+    const Tag* ui = findTag(tags, sl::kBufferTypeUIColorAndAlpha);
+    const Tag* uiAlpha = findTag(tags, sl::kBufferTypeUIAlpha);
     NVSDK_NGX_VK_DLSSG_Eval_Params e{};
     e.pBackbuffer = &backRes;
-    if (shown && hudless)
+    // (with the interface apart NGX needs it, the backbuffer or not)
+    if (hudless && (shown || ui || uiAlpha))
         e.pHudless = &hudlessRes;
     e.pDepth = &depthRes;
     e.pMVecs = &mvecRes;
@@ -1422,8 +1442,6 @@ Result evaluateFg(VkCommandBuffer cmd, Viewport& vp, const sl::Constants& c, con
     // the interface apart, where the application has it so: NGX draws it over
     // a generated frame only where the feature was made for it
     // ("DLSSG.UserInterfaceRecompositionEnabled", slngxSetNgxNumber)
-    const Tag* ui = findTag(tags, sl::kBufferTypeUIColorAndAlpha);
-    const Tag* uiAlpha = findTag(tags, sl::kBufferTypeUIAlpha);
     NVSDK_NGX_Resource_VK uiRes{}, uiAlphaRes{};
     std::string inputs;
     if (ui)
@@ -1482,6 +1500,12 @@ Result evaluateFg(VkCommandBuffer cmd, Viewport& vp, const sl::Constants& c, con
     o.depthSubrectSize = {dExt.width, dExt.height};
     o.backbufferSubrectBase = {bExt.left, bExt.top};
     o.backbufferSubrectSize = {bExt.width, bExt.height};
+    if (ui || uiAlpha)
+    {
+        const auto x = extentOf(hudless ? *hudless : *back);
+        o.hudLessSubrectBase = {x.left, x.top};
+        o.hudLessSubrectSize = {x.width, x.height};
+    }
     o.outputInterpSubrectBase = {oExt.left, oExt.top};
     o.outputInterpSubrectSize = {oExt.width, oExt.height};
     auto evaluate = [&](uint32_t i, uint32_t n) {
@@ -1979,18 +2003,14 @@ SL_NGX_EXPORT Result slFreeResources(sl::Feature feature, const sl::ViewportHand
     if (!ours(feature))
         return Result::eErrorFeatureMissing;
     // its numbers' parameters after the feature itself, below
-    struct Spent
+    struct Freed
     {
-        NVSDK_NGX_Parameter* params = nullptr;
-        ~Spent()
-        {
-            if (params)
-                NVSDK_NGX_VULKAN_DestroyParameters(params);
-        }
-    } spent;
+        Numbers numbers;
+        ~Freed() { destroyParams(numbers); }
+    } freed;
     if (auto n = g.numbers.find({(uint32_t)viewport, feature}); n != g.numbers.end())
     {
-        spent.params = n->second.params;
+        freed.numbers = std::move(n->second);
         g.numbers.erase(n);
     }
     auto it = g.viewports.find((uint32_t)viewport);
