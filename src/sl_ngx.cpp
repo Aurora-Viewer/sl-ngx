@@ -77,6 +77,7 @@ struct Tag
 
 struct Frame
 {
+    uint64_t written = 0; // when it was last written to, counted over the viewport's frames
     bool hasConstants = false;
     sl::Constants constants{};
     std::map<sl::BufferType, Tag> tags;
@@ -123,7 +124,10 @@ struct Viewport
     uint64_t lastUsed = 0;
     bool logNextEvaluate = false;
     int loggedGuides = 0; // Ray Reconstruction's optional guides the log last named: 1 hit distance, 2 responsivity
+    // by number, which says nothing of their age: an application's numbers
+    // may go back (a presenter started again counts from its own)
     std::map<uint32_t, Frame> frames;
+    uint64_t framesWritten = 0;
     // frame generation: its own feature beside the upscaler's
     NVSDK_NGX_Handle* fgHandle = nullptr;
     uint32_t fgWidth = 0, fgHeight = 0, fgFormat = 0, fgRenderWidth = 0, fgRenderHeight = 0;
@@ -670,10 +674,23 @@ const Tag* findTag(const std::map<sl::BufferType, Tag>& tags, sl::BufferType typ
 // outside a frame.
 const Frame* latestFrame(Viewport& vp)
 {
-    for (auto it = vp.frames.rbegin(); it != vp.frames.rend(); ++it)
-        if (it->second.hasConstants)
-            return &it->second;
-    return nullptr;
+    const Frame* latest = nullptr;
+    for (auto& [number, f] : vp.frames)
+        if (f.hasConstants && (!latest || f.written > latest->written))
+            latest = &f;
+    return latest;
+}
+
+// The frame of that number, to write to: made if there is none, in place of
+// the one written to longest ago where kFramesKept are kept.
+Frame& frameToWrite(Viewport& vp, uint32_t number)
+{
+    if (vp.frames.size() >= kFramesKept && !vp.frames.count(number))
+        vp.frames.erase(std::min_element(vp.frames.begin(), vp.frames.end(),
+            [](const auto& a, const auto& b) { return a.second.written < b.second.written; }));
+    Frame& f = vp.frames[number];
+    f.written = ++vp.framesWritten;
+    return f;
 }
 
 Result shapeFor(sl::Feature feature, Viewport& vp, const sl::Constants& c, const Tag* colorIn, const Tag* mvec,
@@ -1517,12 +1534,10 @@ SL_NGX_EXPORT Result slSetConstants(const sl::Constants& values, const sl::Frame
     if (!sameType(values.structType, sl::Constants::s_structType) || values.structVersion < sl::kStructVersion2)
         return Result::eErrorInvalidParameter;
     auto& vp = g.viewports[(uint32_t)viewport];
-    auto& f = vp.frames[(uint32_t)frame];
+    auto& f = frameToWrite(vp, (uint32_t)frame);
     f.constants = values;
     f.constants.next = nullptr;
     f.hasConstants = true;
-    while (vp.frames.size() > kFramesKept)
-        vp.frames.erase(vp.frames.begin());
     return Result::eOk;
 }
 
@@ -1535,7 +1550,7 @@ SL_NGX_EXPORT Result slSetTagForFrame(const sl::FrameToken& frame, const sl::Vie
     if (numResources && !resources)
         return Result::eErrorInvalidParameter;
     auto& vp = g.viewports[(uint32_t)viewport];
-    auto& f = vp.frames[(uint32_t)frame];
+    auto& f = frameToWrite(vp, (uint32_t)frame);
     for (uint32_t i = 0; i < numResources; i++)
     {
         const auto& t = resources[i];
@@ -1562,8 +1577,6 @@ SL_NGX_EXPORT Result slSetTagForFrame(const sl::FrameToken& frame, const sl::Vie
         tag.extent = t.extent;
         f.tags[t.type] = tag;
     }
-    while (vp.frames.size() > kFramesKept)
-        vp.frames.erase(vp.frames.begin());
     return Result::eOk;
 }
 
