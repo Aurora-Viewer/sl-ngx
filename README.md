@@ -43,7 +43,9 @@ make unit DLSS_SDK=/path/to/DLSS   # the library against stand-ins for Vulkan an
 
 CMake works too (`cmake -B build -DDLSS_SDK=/path/to/DLSS && cmake --build build`).
 It also has a Windows (MSVC) recipe that builds `sl_ngx.dll` against the
-SDK's `nvsdk_ngx_d.lib`; that build has not been tried yet.
+SDK's `nvsdk_ngx_d.lib`. The same sources, libraries and `exports.def` built
+with `cl` alone pass `tests/unit`, and `tests/smoke` on an RTX 4080; the
+recipe itself and the presenter in a window have not been tried there.
 
 Put `libsl_ngx.so` in a folder together with the SDK's
 `lib/Linux_x86_64/rel/libnvidia-ngx-dlss.so.*`. NGX loads the models from
@@ -126,7 +128,7 @@ layer's own motion, for which Streamline has no tag, and
 
 Differences from Streamline:
 
-- Vulkan only, manual hooking only. Linux is tested; Windows is written but untested. There is no interposer, no hook into the
+- Vulkan only, manual hooking only. Linux is tested, Windows in part (*Build*). There is no interposer, no hook into the
   application's own swapchain or presents, no D3D, and no features beyond the ones above.
 - Frame generation is evaluated by the application, as DLSS is: there is
   no swapchain hook to present the generated frame, and no

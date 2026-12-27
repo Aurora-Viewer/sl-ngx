@@ -1,5 +1,5 @@
 # Build: cmake -B build -DDLSS_SDK=/path/to/the/NVIDIA/DLSS/SDK && cmake --build build --config Release
-# Linux is tested; the Windows build (MSVC) is written but untested.
+# Linux is tested, Windows (MSVC) in part: README, Build.
 cmake_minimum_required(VERSION 3.16)
 project(sl_ngx CXX)
 set(CMAKE_CXX_STANDARD 17)
@@ -21,6 +21,7 @@ if(WIN32)
         set(NGX_LIB ${DLSS_SDK}/lib/Windows_x86_64/x64/nvsdk_ngx_s.lib)
     endif()
     target_link_libraries(sl_ngx PRIVATE ${NGX_LIB})
+    target_sources(sl_ngx PRIVATE exports.def)
 else()
     target_compile_options(sl_ngx PRIVATE -fvisibility=hidden -Wall -Wno-deprecated-declarations)
     target_link_libraries(sl_ngx PRIVATE ${DLSS_SDK}/lib/Linux_x86_64/libnvsdk_ngx.a dl)
