@@ -14,10 +14,12 @@ written against Streamline's headers can use DLSS on Linux.
 
 - `include/sl/`: fourteen of Streamline's public headers (v2.14.16), unchanged,
   under NVIDIA's MIT licence (`include/sl/LICENSE-Streamline.txt`).
-- `include/sl_ngx/present.h`: sl-ngx's own presenter for frame generation, MIT.
+- `include/sl_ngx/present.h`: sl-ngx's own presenter for frame generation, and
+  `include/sl_ngx/number.h`: a way to numbers of NGX's that Streamline has no
+  field for, both MIT.
 - `src/`: the implementation, MIT (`LICENSE`).
-- `tests/`: a struct layout probe, export and source checks, a GPU smoke test
-  and a presenter test.
+- `tests/`: a struct layout probe, export and source checks, tests that need
+  no GPU, a GPU smoke test and a presenter test.
 
 Nothing of the NVIDIA DLSS SDK is in this repository. You build the library
 against your own copy of the SDK, which you download from NVIDIA and use
@@ -36,6 +38,7 @@ headers lack them (without `VK_NV_low_latency2`, no Reflex or PCL).
 ```bash
 make DLSS_SDK=/path/to/DLSS
 make check DLSS_SDK=/path/to/DLSS
+make unit DLSS_SDK=/path/to/DLSS   # the library against stand-ins for Vulkan and NGX: no GPU, no driver
 ```
 
 CMake works too (`cmake -B build -DDLSS_SDK=/path/to/DLSS && cmake --build build`).
@@ -69,6 +72,9 @@ tests/smoke /folder/with/the/models late-submit    # a replaced feature kept unt
 tests/smoke /folder/with/the/models fg-evaluate-fails  # Frame Generation's first evaluate refused
 tests/smoke /folder/with/the/models fg-fails-run       # refused 601 times: two failure lines
 tests/smoke /folder/with/the/models optimal-refused    # a refused size and an answered one by turns
+tests/smoke /folder/with/the/models rr-inputs   # Ray Reconstruction with the inputs only some applications have
+tests/smoke /folder/with/the/models dlss-bias   # DLSS with its current colour bias
+tests/smoke /folder/with/the/models fg-numbers  # numbers of NGX's set for Frame Generation
 ```
 
 The presenter test needs SDL3 and opens a window; with the Vulkan
@@ -81,6 +87,7 @@ tests/present
 tests/present blocked   # only a window that takes no frames
 tests/present hidden    # only a window whose presents are not shown
 tests/present late      # only a Reflex sleep and a copy that do not end in time
+tests/present choices   # only the hook around each present, and the present modes
 # when the display showed each present, from an application that runs with a library built with -DSLNGX_PACING_LOG:
 # SLNGX_PACING_LOG=/tmp/pacing.log the-application; tests/pacing.py /tmp/pacing.log 120
 ```
@@ -104,12 +111,23 @@ as Streamline does: `kBufferTypeSpecularHitDistance`, how far the
 reflected rays went, and `kBufferTypeResponsivityMask`, how far each pixel
 should follow the new frame over the history (NVIDIA's guide has it for
 preset F). Without them nothing changes; the log says which are tagged,
-once per change.
+once per change. The other inputs NGX takes and Streamline has a tag for are
+handed on too, where the application gives them: for Ray Reconstruction
+`kBufferTypeBiasCurrentColorHint`, `kBufferTypeTransparencyLayer` and its
+`Opacity`, `kBufferTypeColorBeforeTransparency`,
+`kBufferTypeScreenSpaceSubsurfaceScatteringGuide` with the colour before and
+after it, `kBufferTypeDepthOfFieldGuide`, `kBufferTypeDisocclusionMask`,
+`kBufferTypeSpecularMotionVectors`, `kBufferTypeParticleHint` and
+`kBufferTypeAnimatedTextureHint`; for DLSS `kBufferTypeBiasCurrentColorHint`;
+for Frame Generation `kBufferTypeUIColorAndAlpha` and `kBufferTypeUIAlpha`.
+NVIDIA's guides say what each should hold. Not handed on: the transparency
+layer's own motion, for which Streamline has no tag, and
+`kBufferTypeBidirectionalDistortionField`.
 
 Differences from Streamline:
 
-- Vulkan only, manual hooking only. Linux is tested; Windows is written but untested. There is no interposer, no swapchain or
-  present hooks, no D3D, and no features beyond the ones above.
+- Vulkan only, manual hooking only. Linux is tested; Windows is written but untested. There is no interposer, no hook into the
+  application's own swapchain or presents, no D3D, and no features beyond the ones above.
 - Frame generation is evaluated by the application, as DLSS is: there is
   no swapchain hook to present the generated frame, and no
   `sl_dlss_g.h` or its options. For each rendered frame, tag
@@ -138,6 +156,11 @@ Differences from Streamline:
   still return `eErrorNGXFailed` for a refused evaluate, their feature kept.
   A new device (`slSetVulkanInfo`) leaves every feature behind with the
   old one: the next evaluate makes it, whatever the last one returned.
+- A number of NGX's that Streamline's interface has no field for is set with
+  `slngxSetNgxNumber` (`include/sl_ngx/number.h`), for one viewport's DLSS,
+  Ray Reconstruction or Frame Generation, by the name NVIDIA's headers give
+  it. What NGX says itself (what the card can do, how many frames it may
+  generate) is refused. None is set unless the application does.
 - **Failures in a row.** A failure that repeats each frame (a feature NGX
   will not make, an evaluate it refuses, a missing tag, the optimal
   settings refused) is logged at the first and then once in 600 of the
@@ -175,7 +198,12 @@ Differences from Streamline:
   with no limit, and Reflex's calls, a pause and the end behind it: an
   application that can tell when the window showed a present hands the
   presenter a gate (`slngxPresenterSetGate`), which it asks before each
-  present, and it then never enters one that would block. A frame whose `ready`
+  present, and it then never enters one that would block. An application
+  with something that must not run beside a `vkQueuePresentKHR` hands it a
+  hook around each present (`slngxPresenterSetPresentHook`). One that uses
+  the presenter for Reflex alone may choose Mailbox or Immediate instead of
+  FIFO (`slngxPresenterSetPresentMode`): the first generated frame takes it
+  back to FIFO. A frame whose `ready`
   is a second late, or whose copy needs a slot the GPU has kept for a second,
   is dropped too, and released by the GPU after the frames before it: the
   presenter's thread does not wait for the queue. The calling contract
