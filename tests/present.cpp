@@ -10,6 +10,7 @@
 //   tests/present hidden
 //   tests/present late
 //   tests/present choices
+//   tests/present window    (Windows)
 // Runs: Reflex off; a window that takes no frames, then takes them again
 // (the acquire answers VK_NOT_READY from this test's own
 // vkAcquireNextImageKHR; "blocked" runs only this); a window whose presents
@@ -37,18 +38,22 @@
 // report is not reached).
 // Exit 0: every check held and the validation layer reported no error.
 // Exit 2: no NVIDIA device or not supported here.
+#ifdef _WIN32
+#include "win32.h" // a window without SDL, and dlsym
+#else
 #include <vulkan/vulkan.h>
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
+
+#include <dlfcn.h>
+#endif
 
 #include "sl/sl.h"
 #include "sl/sl_helpers_vk.h"
 #include "sl/sl_pcl.h"
 #include "sl/sl_reflex.h"
 #include "sl_ngx/present.h"
-
-#include <dlfcn.h>
 
 #include <algorithm>
 #include <atomic>
@@ -954,6 +959,71 @@ void choices(const Gpu& g, VkSurfaceKHR surface, Run& run)
     slngxPresenterDestroy(p);
 }
 
+#ifdef _WIN32
+// What Windows does to a window without the application's word: minimised
+// (a surface of 0x0, which no swapchain may have), back again, dragged to
+// another size, maximised.
+void desktopWindow(const Gpu& g, VkSurfaceKHR surface, Run& run, HWND win)
+{
+    SlngxPresenter* p = makePresenter(g, surface, g.presenterBits);
+    const auto go = [&](int n, const char* what) {
+        const auto a = stats(p);
+        const auto t0 = std::chrono::steady_clock::now();
+        double longest = 0;
+        for (int i = 0; i < n; i++)
+        {
+            const auto t = std::chrono::steady_clock::now();
+            run.frame(p, true);
+            longest = std::max(longest, msSince(t));
+        }
+        const double ms = msSince(t0);
+        waitValue(g, run.released, run.n);
+        const auto b = stats(p);
+        std::printf("  %s: %d frames in %.0f ms, the longest %.1f; presented %llu, skipped %llu, swapchains %u, %ux%u, error %d\n",
+            what, n, ms, longest, (unsigned long long)(b.realPresented - a.realPresented),
+            (unsigned long long)(b.framesSkipped - a.framesSkipped), b.swapchainsMade - a.swapchainsMade, b.width, b.height,
+            b.lastError);
+        return b.realPresented - a.realPresented;
+    };
+    const auto client = [&] {
+        RECT r;
+        GetClientRect(win, &r);
+        const auto s = stats(p);
+        return s.width == (uint32_t)r.right && s.height == (uint32_t)r.bottom;
+    };
+    check(go(60, "shown") >= 58, "window: every frame presented");
+    ShowWindow(win, SW_MINIMIZE);
+    check(go(60, "minimised") == 0 && stats(p).lastError == VK_SUCCESS, "window: minimised, nothing presented and no error");
+    ShowWindow(win, SW_RESTORE);
+    check(go(60, "restored") >= 50 && client(), "window: presents again once it is back, at its size");
+    ShowWindow(win, SW_MINIMIZE);
+    go(5, "minimised again");
+    VK(slngxPresenterPause(p));
+    slngxPresenterResume(p);
+    ShowWindow(win, SW_RESTORE);
+    check(go(60, "restored after a pause") >= 50 && client(), "window: the same with a pause while minimised");
+    for (int i = 0; i < 40; i++)
+    {
+        SDL_SetWindowSize(win, W + 8 * i, H + 4 * i); // no slngxPresenterResize: the driver's word alone
+        run.frame(p, true);
+    }
+    check(go(30, "dragged") >= 25 && client(), "window: dragged to another size, the swapchain follows");
+    ShowWindow(win, SW_MAXIMIZE);
+    check(go(30, "maximised") >= 25 && client(), "window: maximised");
+    ShowWindow(win, SW_RESTORE);
+    go(30, "normal again");
+    check(stats(p).lastError == VK_SUCCESS || stats(p).lastError == VK_ERROR_OUT_OF_DATE_KHR, "window: no error is left");
+    slngxPresenterDestroy(p);
+    ShowWindow(win, SW_MINIMIZE);
+    SDL_PumpEvents();
+    p = makePresenter(g, surface, g.presenterBits);
+    go(5, "made while minimised");
+    ShowWindow(win, SW_RESTORE);
+    check(go(60, "then shown") >= 50 && client(), "window: a presenter made while minimised presents once it is back");
+    slngxPresenterDestroy(p);
+}
+#endif
+
 } // namespace
 
 // The library's calls come here first (the executable's symbols do), and go
@@ -1016,8 +1086,17 @@ int main(int argc, char** argv)
     const bool hiddenMode = argc > 1 && !std::strcmp(argv[1], "hidden");
     const bool lateMode = argc > 1 && !std::strcmp(argv[1], "late");
     const bool choicesMode = argc > 1 && !std::strcmp(argv[1], "choices");
-    const bool part = blockedMode || hiddenMode || lateMode || choicesMode;
+    const bool windowMode = argc > 1 && !std::strcmp(argv[1], "window"); // Windows only
+    const bool part = blockedMode || hiddenMode || lateMode || choicesMode || windowMode;
     const int frames = argc > 1 && !swapMode && !part ? std::atoi(argv[1]) : 240;
+#ifdef _WIN32
+    if (takeImport("vkAcquireNextImageKHR", (void*)vkAcquireNextImageKHR) +
+            takeImport("vkQueuePresentKHR", (void*)vkQueuePresentKHR) +
+            takeImport("vkWaitSemaphores", (void*)vkWaitSemaphores) +
+            takeImport("vkWaitForFences", (void*)vkWaitForFences) +
+            takeImport("vkQueueWaitIdle", (void*)vkQueueWaitIdle) != 5)
+        return 1;
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO))
     {
         std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
@@ -1327,6 +1406,14 @@ int main(int argc, char** argv)
     }
     if (!part || choicesMode)
         choices(g, surface, run);
+#ifdef _WIN32
+    if (!part || windowMode)
+    {
+        desktopWindow(g, surface, run, win);
+        SDL_SetWindowSize(win, W, H);
+        SDL_PumpEvents();
+    }
+#endif
     if (part)
     {
         std::printf("%d failure(s), %d validation error(s)\n", failures, (int)validationErrors);
