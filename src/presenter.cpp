@@ -190,9 +190,10 @@ struct SlngxPresenter
 
     // The swapchain: made and destroyed on the presenter's thread (or by
     // Destroy once it has stopped); the application's thread (Reflex,
-    // slngxPresenterGetStats) reads it under swapLock. Lock order: gp,
-    // swapLock, gReflexLock; m is never held while swapLock or gp is
-    // taken (a Reflex sleep takes m under gp).
+    // slngxPresenterGetStats) reads it under swapLock. Lock order:
+    // swapLock, then gReflexLock or m. gp is held for no other lock and for
+    // no wait but gpCv's: a call that waits for swapLock has counted itself
+    // in `uses` instead (Use), so it holds up no call but the end.
     std::mutex swapLock;
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     std::vector<VkImage> images;
@@ -218,7 +219,11 @@ struct SlngxPresenter
     bool slotLate = false; // the next slot's last copy ran past kReadyTimeoutNs: said once
 
     VkSemaphore sleepSem = VK_NULL_HANDLE;
-    uint64_t sleepValue = 0; // the last value a Reflex sleep was given (under gp and swapLock)
+    uint64_t sleepValue = 0; // the last value a Reflex sleep was given (under swapLock)
+
+    int uses = 0; // calls of the application under way on it (Use; under gp)
+    // left on a replaced device (abandonPresenter): no call goes there any more
+    std::atomic<bool> left{false};
 
     // handed-over frames and the thread's state
     std::mutex m;
@@ -290,7 +295,7 @@ void pacingLog(const char* what, uint64_t id, uint64_t ns)
 }
 #endif
 
-std::mutex gp;                       // guards gPresenter, gCreating, gEnded and gSleepers
+std::mutex gp;                       // guards gPresenter, gCreating, gEnded and every presenter's `uses`
 std::condition_variable gpCv;
 SlngxPresenter* gPresenter = nullptr;
 bool gCreating = false;
@@ -298,7 +303,56 @@ bool gCreating = false;
 // until slngxPresenterDestroy, so that their address is not reused while
 // the application still holds the handle.
 std::set<SlngxPresenter*> gEnded;
-int gSleepers = 0;
+
+// A call on the running presenter: it stays until the call is over (teardown
+// and Destroy wait for `uses`), without gp held meanwhile.
+class Use
+{
+public:
+    Use()
+    {
+        std::lock_guard<std::mutex> l(gp);
+        take(gPresenter);
+    }
+    // the handle's, if it is the running one
+    explicit Use(SlngxPresenter* handle)
+    {
+        std::lock_guard<std::mutex> l(gp);
+        take(handle == gPresenter ? handle : nullptr);
+    }
+    ~Use()
+    {
+        if (!p)
+            return;
+        {
+            std::lock_guard<std::mutex> l(gp);
+            p->uses--;
+        }
+        gpCv.notify_all();
+    }
+    Use(const Use&) = delete;
+    Use& operator=(const Use&) = delete;
+    explicit operator bool() const { return p; }
+    SlngxPresenter* operator->() const { return p; }
+    SlngxPresenter* get() const { return p; }
+
+private:
+    void take(SlngxPresenter* of)
+    {
+        p = of;
+        if (p)
+            p->uses++;
+    }
+    SlngxPresenter* p = nullptr;
+};
+
+// Waits for the calls under way on a presenter that is no longer the running
+// one, so that none follows.
+void waitUses(SlngxPresenter* p)
+{
+    std::unique_lock<std::mutex> l(gp);
+    gpCv.wait(l, [&] { return p->uses == 0; });
+}
 
 // Whether the handle is the running presenter.
 bool live(SlngxPresenter* p)
@@ -1553,12 +1607,9 @@ void teardown(SlngxPresenter* p)
         p->ending = true;
     }
     p->cv.notify_all();
-    {
-        // a Reflex sleep still waiting on this presenter's semaphore, and
-        // a pace leaving
-        std::unique_lock<std::mutex> l(gp);
-        gpCv.wait(l, [] { return gSleepers == 0; });
-    }
+    // a Reflex sleep still waiting on this presenter's semaphore, a pace
+    // leaving, and any other call on its swapchain
+    waitUses(p);
     {
         std::lock_guard<std::mutex> l(p->m);
         p->stop = true;
@@ -1583,7 +1634,7 @@ void teardown(SlngxPresenter* p)
         PLOG_WARN("sl-ngx presenter: presents still outstanding at the end (%d): their semaphores left", presented);
         p->copied.clear();
     }
-    // every Reflex sleep is over (gSleepers), but one may have stopped
+    // every Reflex sleep is over (waitUses), but one may have stopped
     // waiting before the driver signalled (given up as too long, or the
     // presenter was ended meanwhile): that signal is waited for before the
     // swapchain it was asked of goes. Where it does not come, the semaphore
@@ -1643,11 +1694,11 @@ sl::Result reflexSetOptions(const sl::ReflexOptions& options)
         gReflex.frameLimitUs = options.frameLimitUs;
         gReflex.useMarkersToOptimize = options.useMarkersToOptimize;
     }
-    std::lock_guard<std::mutex> l(gp);
-    if (gPresenter)
+    if (Use p; p)
     {
-        std::lock_guard<std::mutex> s(gPresenter->swapLock);
-        applySleepMode(gPresenter);
+        std::lock_guard<std::mutex> s(p->swapLock);
+        if (!p->left)
+            applySleepMode(p.get());
     }
     return Result::eOk;
 }
@@ -1659,20 +1710,18 @@ sl::Result reflexSleep(const sl::FrameToken&)
     VkSemaphore sem;
     uint64_t value;
     auto limit = std::chrono::duration_cast<std::chrono::microseconds>(kSleepLimit);
-    SlngxPresenter* self;
+    Use p; // for the whole sleep: its semaphore stays
+    if (!p || !p->lowLatency || !p->latencySleep)
+        return Result::eOk;
     {
-        std::lock_guard<std::mutex> l(gp);
-        SlngxPresenter* p = self = gPresenter;
-        if (!p || !p->lowLatency || !p->latencySleep)
+        std::lock_guard<std::mutex> r(gReflexLock);
+        if (gReflex.mode == sl::ReflexMode::eOff && !gReflex.frameLimitUs)
             return Result::eOk;
-        {
-            std::lock_guard<std::mutex> r(gReflexLock);
-            if (gReflex.mode == sl::ReflexMode::eOff && !gReflex.frameLimitUs)
-                return Result::eOk;
-            limit += std::chrono::microseconds(gReflex.frameLimitUs);
-        }
+        limit += std::chrono::microseconds(gReflex.frameLimitUs);
+    }
+    {
         std::lock_guard<std::mutex> s(p->swapLock);
-        if (!p->swapchain)
+        if (!p->swapchain || p->left)
             return Result::eOk;
         value = p->sleepValue + 1;
         VkLatencySleepInfoNV info{VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV};
@@ -1683,7 +1732,6 @@ sl::Result reflexSleep(const sl::FrameToken&)
         p->sleepValue = value; // only a value that will be signalled
         dev = p->dev;
         sem = p->sleepSem;
-        gSleepers++;
     }
     VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
     wi.semaphoreCount = 1;
@@ -1705,22 +1753,14 @@ sl::Result reflexSleep(const sl::FrameToken&)
         VkResult r = vkWaitSemaphores(dev, &wi, kSleepTimeoutNs);
         if (r != VK_TIMEOUT)
             break;
-        std::lock_guard<std::mutex> l(gp); // gp, then m (the lock order)
-        if (gPresenter != self)
-            break;
-        std::lock_guard<std::mutex> m(self->m);
-        if (self->lost || self->failed != VK_SUCCESS)
+        std::lock_guard<std::mutex> m(p->m);
+        if (p->ending || p->lost || p->failed != VK_SUCCESS)
             break;
         waited += std::chrono::nanoseconds(kSleepTimeoutNs);
         late = waited >= limit;
         if (late)
             break;
     }
-    {
-        std::lock_guard<std::mutex> l(gp);
-        gSleepers--;
-    }
-    gpCv.notify_all();
     if (late)
     {
         PLOG_ERROR("sl-ngx presenter: the driver did not end a Reflex sleep in %.1f s: given up",
@@ -1751,13 +1791,12 @@ sl::Result pclSetMarker(sl::PCLMarker m, const sl::FrameToken& frame)
     case sl::PCLMarker::eOutOfBandPresentEnd: vk = VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_END_NV; break;
     default: return Result::eOk; // no Vulkan counterpart (the PC Latency ping, ...)
     }
-    std::lock_guard<std::mutex> l(gp);
-    SlngxPresenter* p = gPresenter;
+    Use p;
     if (!p)
         return Result::eOk;
     std::lock_guard<std::mutex> s(p->swapLock);
-    if (p->swapchain)
-        marker(p, vk, realPresentId((uint32_t)frame));
+    if (p->swapchain && !p->left)
+        marker(p.get(), vk, realPresentId((uint32_t)frame));
 #else
     (void)m, (void)frame;
 #endif
@@ -1785,12 +1824,11 @@ sl::Result reflexGetState(sl::ReflexState& state)
         for (auto& r : state.frameReport2)
             r = sl::ReflexReport2{};
 #if SLNGX_HAVE_LL2
-    std::lock_guard<std::mutex> l(gp);
-    SlngxPresenter* p = gPresenter;
+    Use p;
     if (!p || !p->lowLatency || !p->getTimings)
         return Result::eOk;
     std::lock_guard<std::mutex> s(p->swapLock);
-    if (!p->swapchain)
+    if (!p->swapchain || p->left)
         return Result::eOk;
     VkLatencyTimingsFrameReportNV reports[sl::kReflexFrameReportCount];
     for (auto& r : reports)
@@ -1856,7 +1894,10 @@ void abandonPresenter()
         gEnded.insert(p);
     }
     // no Vulkan call and no join: the old device may be lost, and its
-    // thread stuck in a call on it; slngxPresenterDestroy joins it
+    // thread stuck in a call on it; slngxPresenterDestroy joins it. Nor a
+    // wait for the application's calls under way, which that thread may hold
+    // up: they make none on the old device once they are through (`left`)
+    p->left = true;
     {
         std::lock_guard<std::mutex> l(p->m);
         p->stop = true;
@@ -2181,12 +2222,9 @@ SL_NGX_EXPORT void slngxPresenterResume(SlngxPresenter* p)
 
 SL_NGX_EXPORT VkResult slngxPresenterPace(SlngxPresenter* p, uint32_t frame, uint64_t timeoutNs)
 {
-    {
-        std::lock_guard<std::mutex> l(gp);
-        if (!p || p != gPresenter)
-            return VK_ERROR_DEVICE_LOST;
-        gSleepers++; // Destroy and the presenter's end wait for it
-    }
+    const Use use(p); // Destroy and the presenter's end wait for it
+    if (!use)
+        return VK_ERROR_DEVICE_LOST;
     VkResult r = VK_SUCCESS;
     {
         std::unique_lock<std::mutex> l(p->m);
@@ -2221,11 +2259,6 @@ SL_NGX_EXPORT VkResult slngxPresenterPace(SlngxPresenter* p, uint32_t frame, uin
                 r = VK_ERROR_DEVICE_LOST;
         }
     }
-    {
-        std::lock_guard<std::mutex> l(gp);
-        gSleepers--;
-    }
-    gpCv.notify_all();
     return r;
 }
 
@@ -2302,11 +2335,8 @@ SL_NGX_EXPORT void slngxPresenterDestroy(SlngxPresenter* p)
     {
         // ended under the application: its Vulkan objects are destroyed
         // already, or were left on a replaced device; only its thread may
-        // remain, and a Reflex sleep may still wait on that device
-        {
-            std::unique_lock<std::mutex> l(gp);
-            gpCv.wait(l, [] { return gSleepers == 0; });
-        }
+        // remain, and a Reflex or PCL call may still wait there
+        waitUses(p);
         if (p->thread.joinable())
             p->thread.join();
         delete p;
