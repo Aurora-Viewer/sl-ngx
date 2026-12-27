@@ -122,6 +122,10 @@ after it, `kBufferTypeDepthOfFieldGuide`, `kBufferTypeDisocclusionMask`,
 `kBufferTypeSpecularMotionVectors`, `kBufferTypeParticleHint` and
 `kBufferTypeAnimatedTextureHint`; for DLSS `kBufferTypeBiasCurrentColorHint`;
 for Frame Generation `kBufferTypeUIColorAndAlpha` and `kBufferTypeUIAlpha`.
+For Frame Generation NGX makes use of the interface only where the feature
+was made for it: tag one of the two and `kBufferTypeHUDLessColor`, and set
+`DLSSG.UserInterfaceRecompositionEnabled` to 1 with `slngxSetNgxNumber`,
+`atCreate` not 0.
 NVIDIA's guides and headers say what each should hold. Not handed on, though
 NGX has a place for them: the transparency layer's own motion, for which
 Streamline has no tag; `kBufferTypeBidirectionalDistortionField`; and most of
