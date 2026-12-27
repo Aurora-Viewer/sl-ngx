@@ -158,6 +158,16 @@ struct Frame
     uint64_t releasedValue = 0;
 };
 
+// A swapchain taken out of use while its presents or a Reflex sleep on it were
+// not known to be over (retire): destroyed once they are (destroyLeft).
+struct LeftSwapchain
+{
+    VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+    std::vector<VkSemaphore> semaphores; // its presents'
+    uint64_t sleepValue = 0;
+    bool pending[kSlots][kPresents]{};   // the places whose last present was one of its
+};
+
 // Reflex's options, kept for every swapchain the presenter makes.
 std::mutex gReflexLock;
 sl::ReflexOptions gReflex{};
@@ -208,6 +218,7 @@ struct SlngxPresenter
     // swapLock; the presenter's thread reads it without (only countShown,
     // under swapLock, lowers it)
     std::atomic<uint32_t> timingPending{0};
+    std::vector<LeftSwapchain> leftSwapchains; // (presenter's thread)
     uint64_t lastRealId = 0;    // the last rendered frame's present id
     bool idWarned = false, suboptimalRemade = false;
 
@@ -413,6 +424,15 @@ void destroySwapchainParts(SlngxPresenter* p, VkSwapchainKHR sc, std::vector<VkS
         vkDestroySwapchainKHR(p->dev, sc, nullptr);
 }
 
+// The presentation engine is done with a place's last present, as its fence
+// says, with that of an old swapchain too.
+void presentOver(SlngxPresenter* p, uint32_t slot, uint32_t h)
+{
+    p->slots[slot].presentPending[h] = false;
+    for (auto& old : p->leftSwapchains)
+        old.pending[slot][h] = false;
+}
+
 // With present fences (maint1): waits until the presentation engine is
 // done with every present made so far, at most kReadyTimeoutNs. Without
 // them VK_KHR_swapchain gives no such signal, and the vkQueueWaitIdle
@@ -429,16 +449,48 @@ VkResult waitPresented(SlngxPresenter* p)
         return VK_SUCCESS;
     VkResult r = vkWaitForFences(p->dev, n, fences, VK_TRUE, kReadyTimeoutNs);
     if (r == VK_SUCCESS)
-        for (auto& s : p->slots)
-            std::fill(std::begin(s.presentPending), std::end(s.presentPending), false);
+        for (uint32_t s = 0; s < kSlots; s++)
+            for (uint32_t h = 0; h < kPresents; h++)
+                presentOver(p, s, h);
     return r;
+}
+
+// Whether the Reflex sleeps up to `value` are over. Never waits.
+bool sleepsOver(SlngxPresenter* p, uint64_t value)
+{
+    uint64_t reached = 0;
+    return !p->sleepSem || !value ||
+        (vkGetSemaphoreCounterValue(p->dev, p->sleepSem, &reached) == VK_SUCCESS && reached >= value);
+}
+
+// Destroys the swapchains retire left whose use is over by now. Never waits.
+void destroyLeft(SlngxPresenter* p)
+{
+    if (p->leftSwapchains.empty())
+        return;
+    for (uint32_t s = 0; s < kSlots; s++)
+        for (uint32_t h = 0; h < kPresents; h++)
+            if (p->slots[s].presentPending[h] && vkGetFenceStatus(p->dev, p->slots[s].presented[h]) == VK_SUCCESS)
+                presentOver(p, s, h);
+    auto over = [&](LeftSwapchain& old) {
+        for (auto& places : old.pending)
+            if (std::find(std::begin(places), std::end(places), true) != std::end(places))
+                return false;
+        if (!sleepsOver(p, old.sleepValue))
+            return false;
+        destroySwapchainParts(p, old.swapchain, old.semaphores);
+        PLOG_INFO("sl-ngx presenter: an old swapchain destroyed, its last present over");
+        return true;
+    };
+    auto& all = p->leftSwapchains;
+    all.erase(std::remove_if(all.begin(), all.end(), over), all.end());
 }
 
 // Destroys a swapchain taken out of p->swapchain (a retired one: it was the
 // oldSwapchain of the one made after it), once the presentation engine is
 // done with its presents and a Reflex sleep the application issued on it
-// is over. Where either is not known to be over, it is left undestroyed:
-// a retired swapchain holds no surface.
+// is over. Where either is not known to be over, it is kept until it is
+// (destroyLeft) or the presenter ends.
 void retire(SlngxPresenter* p, VkSwapchainKHR sc, std::vector<VkSemaphore>& sems, uint64_t sleepValue)
 {
     VkResult r = sc ? waitPresented(p) : VK_SUCCESS;
@@ -453,8 +505,14 @@ void retire(SlngxPresenter* p, VkSwapchainKHR sc, std::vector<VkSemaphore>& sems
     // a lost device's objects may be destroyed whatever is pending
     if (r != VK_SUCCESS && r != VK_ERROR_DEVICE_LOST)
     {
-        PLOG_WARN("sl-ngx presenter: an old swapchain is still in use (%d): left undestroyed", r);
-        sems.clear();
+        PLOG_WARN("sl-ngx presenter: an old swapchain is still in use (%d): kept until it is not", r);
+        LeftSwapchain old;
+        old.swapchain = sc;
+        old.semaphores.swap(sems);
+        old.sleepValue = sleepValue;
+        for (uint32_t s = 0; s < kSlots; s++)
+            std::copy(std::begin(p->slots[s].presentPending), std::end(p->slots[s].presentPending), old.pending[s]);
+        p->leftSwapchains.push_back(std::move(old));
         return;
     }
     destroySwapchainParts(p, sc, sems);
@@ -1052,7 +1110,7 @@ VkResult copyOne(SlngxPresenter* p, uint32_t slot, uint32_t h, const SlngxPresen
         VkResult w = waitPresentFence(p, s.presented[h]);
         if (w != VK_SUCCESS)
             return w;
-        s.presentPending[h] = false;
+        presentOver(p, slot, h);
     }
     if (s.presented[h])
     {
@@ -1464,6 +1522,7 @@ void process(SlngxPresenter* p, const Frame& f)
     }
     // reports of earlier presents first: they free timing queue slots
     countShown(p);
+    destroyLeft(p);
     if (remake || !p->swapchain)
     {
         r = vkQueueWaitIdle(p->queue);
@@ -1649,6 +1708,8 @@ void teardown(SlngxPresenter* p)
     {
         PLOG_WARN("sl-ngx presenter: presents still outstanding at the end (%d): their semaphores left", presented);
         p->copied.clear();
+        for (auto& old : p->leftSwapchains)
+            old.semaphores.clear();
     }
     // every Reflex sleep is over (waitUses), but one may have stopped
     // waiting before the driver signalled (given up as too long, or the
@@ -1674,6 +1735,9 @@ void teardown(SlngxPresenter* p)
     }
     destroySwapchainParts(p, p->swapchain, p->copied);
     p->swapchain = VK_NULL_HANDLE;
+    for (auto& old : p->leftSwapchains)
+        destroySwapchainParts(p, old.swapchain, old.semaphores);
+    p->leftSwapchains.clear();
     for (auto& s : p->slots)
     {
         for (auto sem : s.acquired)
