@@ -295,6 +295,64 @@ typedef struct SlngxPresentGate
 // ended.
 VkResult slngxPresenterSetGate(SlngxPresenter* presenter, const SlngxPresentGate* gate);
 
+// Several generated frames. DLSS Multi Frame Generation makes up to five
+// frames between two rendered ones, as many as the card allows
+// (slngxGetMultiFrame). Each takes an evaluate of its own, told which one it
+// makes (slngxSetGeneratedFrame), and slngxPresentMulti hands them over with
+// the rendered frame. The presenter then shows count + 1 frames per rendered
+// one, evenly spaced over the time between two rendered frames, the first at
+// once. At the display's refresh (FIFO) it takes rendered frames at
+// refresh / (count + 1) at most, and what is said above of a half of the
+// refresh rate, of two frames per rendered one and of the generated frame
+// holds for all of them. The three functions come together: an sl-ngx
+// without them makes and shows one generated frame.
+#define SLNGX_MULTI_VERSION 1
+#define SLNGX_MULTI_MAX 5
+
+typedef struct SlngxMultiFrame
+{
+    uint32_t version;           // SLNGX_MULTI_VERSION
+    uint32_t maxGenerated;      // the generated frames per rendered one this card and driver allow, at
+                                // most SLNGX_MULTI_MAX; 1: no multi frame generation; 0: no frame generation
+} SlngxMultiFrame;
+
+// VK_ERROR_INITIALIZATION_FAILED: a null argument or another version.
+// VK_ERROR_DEVICE_LOST: no device yet (slSetVulkanInfo), or NGX did not
+// start on it.
+VkResult slngxGetMultiFrame(SlngxMultiFrame* out);
+
+// Which generated frame the viewport's next slEvaluateFeature of
+// kFeatureDLSS_G makes: `index`, from 1 on, of `count`. It holds for that
+// evaluate alone; one it was not called for makes the first of one. The
+// frames of one rendered frame are evaluated in order, 1 to `count`, with the
+// same `count` and inputs. One output image may serve all of them, if each is
+// read before the next evaluate writes it. An index out of that order is
+// refused there (sl::Result::eErrorInvalidParameter), as every index after a
+// refused one, up to the next 1. A rendered frame left before its last one
+// costs the next its missing evaluates. `count` may change with each rendered
+// frame. VK_ERROR_INITIALIZATION_FAILED: `index` is 0 or above `count`, or
+// `count` above what the card allows.
+VkResult slngxSetGeneratedFrame(uint32_t viewport, uint32_t index, uint32_t count);
+
+// SlngxPresentFrame with more than one generated frame: all of it holds here
+// for every image.
+typedef struct SlngxPresentFrames
+{
+    uint32_t version;           // SLNGX_MULTI_VERSION
+    uint32_t frame;             // as SlngxPresentFrame's
+    uint32_t generatedCount;    // at most SLNGX_MULTI_MAX; 0: the rendered frame alone
+    const SlngxPresentImage* generated; // `generatedCount` of them, in the order they are shown; read
+                                // during the call alone
+    SlngxPresentImage real;
+    VkSemaphore ready;          // once every image is written
+    uint64_t readyValue;
+    VkSemaphore released;       // once every image was read
+    uint64_t releasedValue;
+} SlngxPresentFrames;
+
+// As slngxPresent, and mixed with it at will.
+VkResult slngxPresentMulti(SlngxPresenter* presenter, const SlngxPresentFrames* frames, uint64_t timeoutNs);
+
 typedef VkResult (*PFN_slngxPresenterCreate)(const SlngxPresenterDesc*, SlngxPresenter**);
 typedef VkResult (*PFN_slngxPresent)(SlngxPresenter*, const SlngxPresentFrame*, uint64_t);
 typedef void (*PFN_slngxPresenterResize)(SlngxPresenter*, uint32_t, uint32_t);
@@ -306,6 +364,9 @@ typedef VkResult (*PFN_slngxPresenterPace)(SlngxPresenter*, uint32_t, uint64_t);
 typedef VkResult (*PFN_slngxPresenterGetPace)(SlngxPresenter*, SlngxPresenterPaceStats*);
 typedef VkResult (*PFN_slngxPresenterGetWindow)(SlngxPresenter*, SlngxPresenterWindow*);
 typedef VkResult (*PFN_slngxPresenterSetGate)(SlngxPresenter*, const SlngxPresentGate*);
+typedef VkResult (*PFN_slngxGetMultiFrame)(SlngxMultiFrame*);
+typedef VkResult (*PFN_slngxSetGeneratedFrame)(uint32_t, uint32_t, uint32_t);
+typedef VkResult (*PFN_slngxPresentMulti)(SlngxPresenter*, const SlngxPresentFrames*, uint64_t);
 
 #ifdef __cplusplus
 }

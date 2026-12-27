@@ -2,7 +2,7 @@
 // only, on a real NVIDIA Vulkan device. Upscales a flat colour and checks
 // the output took it on.
 //
-//   tests/smoke <model folder> [rr|rr-guides|both|abandon|fg|fg-abandon|fg-evaluate-fails|fg-fails-run|optimal-refused|exposure|auto-exposure|late-exposure|late-submit]
+//   tests/smoke <model folder> [rr|rr-guides|both|abandon|fg|fg-multi|fg-abandon|fg-evaluate-fails|fg-fails-run|optimal-refused|exposure|auto-exposure|late-exposure|late-submit]
 // "rr-guides" runs Ray Reconstruction with its two optional guides tagged,
 // the reflections' hit distance and the responsivity mask, each for the first
 // half of the run: the log must name both while they are tagged, neither once
@@ -10,7 +10,12 @@
 // one device. "abandon" runs
 // DLSS on one device, leaves its feature there and runs DLSS again on a
 // second device (as after a device loss: no NGX call on the first);
-// "fg-abandon" does the same with Frame Generation. "fg-evaluate-fails"
+// "fg-abandon" does the same with Frame Generation. "fg-multi" pans a picture
+// and has one to as many frames generated as the card allows, the count
+// changing from one rendered frame to the next: each must show the picture at
+// its own part of the way; and generated frames asked for out of order, or
+// after a refused one, must be refused and leave the next ones whole.
+// "fg-evaluate-fails"
 // hands Frame Generation's first evaluate an output region larger than its
 // image: NGX makes the feature, then refuses the evaluate, and the call must
 // say so with eErrorComputeFailed, not eErrorNGXFailed (a feature not
@@ -40,7 +45,9 @@
 #include "sl/sl_dlss.h"
 #include "sl/sl_dlss_d.h"
 #include "sl/sl_helpers_vk.h"
+#include "sl_ngx/present.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -431,11 +438,257 @@ static int frameGeneration(VkQueue queue, uint32_t family, bool free = true, int
     return bad ? 1 : 0;
 }
 
+// Several generated frames: a textured picture that moves kPan pixels to the
+// right each frame, with a bright square whose place tells where a generated
+// frame has it.
+static int generatedFrames(VkQueue queue, uint32_t family)
+{
+    std::printf("--- Multi Frame Generation\n");
+    SlngxMultiFrame multi{SLNGX_MULTI_VERSION, 0};
+    VK(slngxGetMultiFrame(&multi));
+    const uint32_t most = multi.maxGenerated;
+    std::printf("generated frames at most: %u\n", most);
+    if (!most)
+        return 2;
+    int bad = 0;
+    auto check = [&](bool ok, const char* what) {
+        std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
+        bad += !ok;
+    };
+    const uint32_t view = 11;
+    check(slngxSetGeneratedFrame(view, 0, 1) != VK_SUCCESS && slngxSetGeneratedFrame(view, 2, 1) != VK_SUCCESS &&
+            slngxSetGeneratedFrame(view, 1, most + 1) != VK_SUCCESS,
+        "no index 0, none above the count, no count above the card's");
+    SlngxMultiFrame other{SLNGX_MULTI_VERSION + 1, 0};
+    check(slngxGetMultiFrame(&other) != VK_SUCCESS && slngxGetMultiFrame(nullptr) != VK_SUCCESS,
+        "another version is refused");
+
+    const uint32_t w = 1920, h = 1080, kPan = 48, kSquare = 200;
+    const VkImageAspectFlags C = VK_IMAGE_ASPECT_COLOR_BIT, D = VK_IMAGE_ASPECT_DEPTH_BIT;
+    const VkImageUsageFlags in = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    Image picture = makeImage(w, h, VK_FORMAT_R8G8B8A8_UNORM, in, C);
+    Image depth = makeImage(w, h, VK_FORMAT_D32_SFLOAT, in, D);
+    Image motion = makeImage(w, h, VK_FORMAT_R16G16_SFLOAT, in, C);
+    Image output = makeImage(w, h, VK_FORMAT_R8G8B8A8_UNORM, in | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, C);
+
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = (VkDeviceSize)w * h * 4;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VkBuffer buffer;
+    VK(vkCreateBuffer(dev, &bci, nullptr, &buffer));
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(dev, buffer, &mr);
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = mr.size;
+    ai.memoryTypeIndex =
+        memoryType(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    VkDeviceMemory memory;
+    VK(vkAllocateMemory(dev, &ai, nullptr, &memory));
+    VK(vkBindBufferMemory(dev, buffer, memory, 0));
+    uint8_t* px = nullptr;
+    VK(vkMapMemory(dev, memory, 0, VK_WHOLE_SIZE, 0, (void**)&px));
+
+    VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pci.queueFamilyIndex = family;
+    VkCommandPool pool;
+    VK(vkCreateCommandPool(dev, &pci, nullptr, &pool));
+    VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    cai.commandPool = pool;
+    cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cai.commandBufferCount = 1;
+    VkCommandBuffer cmd;
+    VK(vkAllocateCommandBuffers(dev, &cai, &cmd));
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence;
+    VK(vkCreateFence(dev, &fci, nullptr, &fence));
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    auto submit = [&] {
+        VK(vkEndCommandBuffer(cmd));
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd;
+        VK(vkQueueSubmit(queue, 1, &si, fence));
+        VK(vkWaitForFences(dev, 1, &fence, VK_TRUE, 5000000000ull));
+        VK(vkResetFences(dev, 1, &fence));
+    };
+    VkBufferImageCopy whole{};
+    whole.imageSubresource = {C, 0, 0, 1};
+    whole.imageExtent = {w, h, 1};
+    const auto DST = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, SRC = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    const auto RO = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, GEN = VK_IMAGE_LAYOUT_GENERAL;
+
+    VK(vkBeginCommandBuffer(cmd, &begin));
+    barrier(cmd, motion, C, VK_IMAGE_LAYOUT_UNDEFINED, DST);
+    // from this frame to the last one, in pixels
+    VkClearColorValue back{{-(float)kPan, 0, 0, 0}};
+    VkImageSubresourceRange crange{C, 0, 1, 0, 1}, drange{D, 0, 1, 0, 1};
+    vkCmdClearColorImage(cmd, motion.image, DST, &back, 1, &crange);
+    barrier(cmd, motion, C, DST, RO);
+    barrier(cmd, depth, D, VK_IMAGE_LAYOUT_UNDEFINED, DST);
+    VkClearDepthStencilValue mid{0.5f, 0};
+    vkCmdClearDepthStencilImage(cmd, depth.image, DST, &mid, 1, &drange);
+    barrier(cmd, depth, D, DST, RO);
+    barrier(cmd, picture, C, VK_IMAGE_LAYOUT_UNDEFINED, RO);
+    barrier(cmd, output, C, VK_IMAGE_LAYOUT_UNDEFINED, GEN);
+    submit();
+
+    sl::Resource rPicture = resourceOf(picture, RO), rDepth = resourceOf(depth, RO), rMotion = resourceOf(motion, RO),
+                 rOut = resourceOf(output, GEN);
+    const auto L = sl::ResourceLifecycle::eValidUntilEvaluate;
+    sl::Extent ext{0, 0, w, h}, tooBig{0, 0, 2 * w, 2 * h};
+    sl::ResourceTag tags[] = {
+        sl::ResourceTag(&rPicture, sl::kBufferTypeHUDLessColor, L, &ext),
+        sl::ResourceTag(&rDepth, sl::kBufferTypeDepth, L, &ext),
+        sl::ResourceTag(&rMotion, sl::kBufferTypeMotionVectors, L, &ext),
+    };
+    sl::ResourceTag outTag(&rOut, sl::kBufferTypeScalingOutputColor, L, &ext);
+    sl::ResourceTag badOutTag(&rOut, sl::kBufferTypeScalingOutputColor, L, &tooBig);
+
+    sl::Constants c{};
+    sl::float4x4 identity;
+    identity.setRow(0, {1, 0, 0, 0});
+    identity.setRow(1, {0, 1, 0, 0});
+    identity.setRow(2, {0, 0, 1, 0});
+    identity.setRow(3, {0, 0, 0, 1});
+    c.cameraViewToClip = c.clipToCameraView = c.clipToLensClip = c.clipToPrevClip = c.prevClipToClip = identity;
+    c.jitterOffset = {0, 0};
+    c.mvecScale = {1.0f / w, 1.0f / h};
+    c.cameraPinholeOffset = {0, 0};
+    c.cameraPos = {0, 0, 0};
+    c.cameraUp = {0, 1, 0};
+    c.cameraRight = {1, 0, 0};
+    c.cameraFwd = {0, 0, -1};
+    c.cameraNear = 0.1f;
+    c.cameraFar = 1000.0f;
+    c.cameraFOV = 1.0f;
+    c.cameraAspectRatio = (float)w / h;
+    c.depthInverted = sl::Boolean::eFalse;
+    c.cameraMotionIncluded = sl::Boolean::eTrue;
+    c.motionVectors3D = sl::Boolean::eFalse;
+    c.orthographicProjection = sl::Boolean::eFalse;
+    c.motionVectorsDilated = sl::Boolean::eFalse;
+    c.motionVectorsJittered = sl::Boolean::eFalse;
+    c.reset = sl::Boolean::eFalse;
+
+    sl::ViewportHandle viewport(view);
+    sl::FrameToken* token = nullptr;
+    uint32_t rendered = 0;
+    auto left = [&](uint32_t frame) { return 100.0 + (frame % 30) * kPan; };
+    // the next rendered frame, drawn and tagged
+    auto render = [&] {
+        const uint32_t frame = rendered++, x0 = (uint32_t)left(frame), y0 = (h - kSquare) / 2;
+        for (uint32_t y = 0; y < h; y++)
+            for (uint32_t x = 0; x < w; x++)
+            {
+                const uint32_t u = x + 4096 - x0;
+                const bool square = x >= x0 && x < x0 + kSquare && y >= y0 && y < y0 + kSquare;
+                const uint8_t v = (uint8_t)(30 + ((u / 16 * 7 + y / 16 * 13) % 11) * 5);
+                uint8_t* q = px + ((size_t)y * w + x) * 4;
+                q[0] = square ? 250 : v;
+                q[1] = v, q[2] = (uint8_t)(90 - v / 2), q[3] = 255;
+            }
+        VK(vkBeginCommandBuffer(cmd, &begin));
+        barrier(cmd, picture, C, RO, DST);
+        vkCmdCopyBufferToImage(cmd, buffer, picture.image, DST, 1, &whole);
+        barrier(cmd, picture, C, DST, RO);
+        submit();
+        SL(slGetNewFrameToken(token, nullptr));
+        SL(slSetConstants(c, *token, viewport));
+        VK(vkBeginCommandBuffer(cmd, &begin));
+        SL(slSetTagForFrame(*token, viewport, tags, 3, (sl::CommandBuffer*)cmd));
+        submit();
+    };
+    auto evaluate = [&](sl::ResourceTag& out) {
+        const sl::BaseStructure* inputs[] = {&viewport, &out};
+        VK(vkBeginCommandBuffer(cmd, &begin));
+        const sl::Result r = slEvaluateFeature(sl::kFeatureDLSS_G, *token, inputs, 2, (sl::CommandBuffer*)cmd);
+        submit();
+        return r;
+    };
+    // where the square stands in the output, by its middle row's red
+    auto square = [&] {
+        VK(vkBeginCommandBuffer(cmd, &begin));
+        barrier(cmd, output, C, GEN, SRC);
+        vkCmdCopyImageToBuffer(cmd, output.image, SRC, buffer, 1, &whole);
+        barrier(cmd, output, C, SRC, GEN);
+        submit();
+        double sum = 0, at = 0;
+        for (uint32_t y = h / 2 - 40; y < h / 2 + 40; y++)
+            for (uint32_t x = 0; x < w; x++)
+                if (const uint8_t r = px[((size_t)y * w + x) * 4]; r > 165)
+                    sum += r, at += (double)r * x;
+        return sum > 0 ? at / sum - (kSquare - 1) / 2.0 : -1e9;
+    };
+    // the generated frames of the rendered frame under way, each where it
+    // should be: `from` the last rendered frame or this one (a history
+    // started again gives this one)
+    auto makes = [&](uint32_t count, bool again, const char* what) {
+        double worst = 0;
+        bool made = true;
+        const double now = left(rendered - 1), was = again ? now : left(rendered - 2);
+        for (uint32_t i = 1; i <= count; i++)
+        {
+            if (count > 1)
+                VK(slngxSetGeneratedFrame(view, i, count));
+            made = made && evaluate(outTag) == sl::Result::eOk;
+            worst = std::max(worst, std::fabs(square() - (was + (now - was) * i / (count + 1))));
+        }
+        char line[160];
+        std::snprintf(line, sizeof line, "%s: %u generated, at most %.2f pixels from their place", what, count, worst);
+        check(made && worst <= 1.0, line);
+    };
+
+    render();
+    makes(1, true, "the first frame");
+    for (uint32_t round = 0; round < 2; round++)
+        for (uint32_t count = 1; count <= most; count++)
+        {
+            render();
+            makes(round ? most + 1 - count : count, false, round ? "the count going down" : "the count going up");
+        }
+    if (most > 1)
+    {
+        const auto invalid = sl::Result::eErrorInvalidParameter;
+        render();
+        VK(slngxSetGeneratedFrame(view, 1, most));
+        SL(evaluate(outTag));
+        render();
+        makes(most, false, "after a frame with the first of its generated ones alone");
+        render();
+        VK(slngxSetGeneratedFrame(view, 2, 2));
+        check(evaluate(outTag) == invalid, "the second without the first is refused");
+        makes(2, false, "after it");
+        render();
+        VK(slngxSetGeneratedFrame(view, 1, 2));
+        SL(evaluate(outTag));
+        // the second never asked for
+        render();
+        makes(2, false, "after a frame whose second was not made");
+        render();
+        makes(2, false, "the frame after");
+        render();
+        VK(slngxSetGeneratedFrame(view, 1, 2));
+        SL(evaluate(outTag));
+        VK(slngxSetGeneratedFrame(view, 2, 2));
+        check(evaluate(badOutTag) == sl::Result::eErrorComputeFailed, "a second NGX refuses says so");
+        VK(slngxSetGeneratedFrame(view, 2, 2));
+        check(evaluate(outTag) == invalid, "and is not made after that");
+        render();
+        makes(1, false, "after a refused second");
+        render();
+        makes(most, false, "the frame after");
+    }
+    check(fgMade == 1, "one feature made for all of it");
+    SL(slFreeResources(sl::kFeatureDLSS_G, viewport));
+    return bad ? 1 : 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc < 2)
     {
-        std::fprintf(stderr, "usage: %s <model folder> [rr|rr-guides|both|abandon|fg|fg-abandon|fg-evaluate-fails|fg-fails-run|optimal-refused|exposure|auto-exposure|late-exposure|late-submit]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <model folder> [rr|rr-guides|both|abandon|fg|fg-multi|fg-abandon|fg-evaluate-fails|fg-fails-run|optimal-refused|exposure|auto-exposure|late-exposure|late-submit]\n", argv[0]);
         return 1;
     }
     std::vector<sl::Feature> features = {sl::kFeatureDLSS};
@@ -448,7 +701,8 @@ int main(int argc, char** argv)
     const bool fgFails = argc > 2 && std::strcmp(argv[2], "fg-evaluate-fails") == 0;
     const bool fgFailsRun = argc > 2 && std::strcmp(argv[2], "fg-fails-run") == 0;
     const bool optimalRefused = argc > 2 && std::strcmp(argv[2], "optimal-refused") == 0;
-    const bool fg = fgAbandon || fgFails || fgFailsRun || (argc > 2 && std::strcmp(argv[2], "fg") == 0);
+    const bool fgMulti = argc > 2 && std::strcmp(argv[2], "fg-multi") == 0;
+    const bool fg = fgAbandon || fgMulti || fgFails || fgFailsRun || (argc > 2 && std::strcmp(argv[2], "fg") == 0);
     if (fg)
         features = {sl::kFeatureDLSS_G};
     const bool exposure = argc > 2 && std::strcmp(argv[2], "exposure") == 0;
@@ -600,6 +854,13 @@ int main(int argc, char** argv)
 
     if (fg)
     {
+        if (fgMulti)
+        {
+            const int r = generatedFrames(queue, family);
+            SL(slShutdown());
+            std::puts(r == 0 ? "PASS" : r == 2 ? "not supported" : "FAIL: see above");
+            return r;
+        }
         int r = frameGeneration(queue, family, !fgAbandon, fgFails ? 1 : fgFailsRun ? 601 : 0);
         if (fgAbandon && r == 0)
         {
