@@ -79,6 +79,7 @@ struct Device
     std::map<VkFence, bool> fences;
     std::map<VkSwapchainKHR, VkPresentModeKHR> swapchains; // not destroyed
     uint32_t nextImage = 0;
+    VkExtent2D extent{0xffffffffu, 0xffffffffu}; // the surface's
     std::vector<VkPresentModeKHR> modes{VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_MAILBOX_KHR,
         VK_PRESENT_MODE_IMMEDIATE_KHR};
 
@@ -333,7 +334,7 @@ VkResult vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice, VkSurfaceKH
 {
     *c = {};
     c->minImageCount = 2;
-    c->currentExtent = {0xffffffffu, 0xffffffffu};
+    c->currentExtent = dev->read([](Device& d) { return d.extent; });
     c->minImageExtent = {1, 1};
     c->maxImageExtent = {8192, 8192};
     c->supportedTransforms = c->currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
@@ -1130,6 +1131,28 @@ void endWaitsForTheMarker()
     CHECK(dev->read([](Device& d) { return d.markers; }) > 0);
 }
 
+// A presenter that cannot be made (a minimised window) is an error, not a
+// crash, and the next one is made.
+void creationRefused()
+{
+    Library lib;
+    dev->change([](Device& d) { d.extent = {0, 0}; });
+    SlngxPresenterDesc d{};
+    d.version = SLNGX_PRESENTER_VERSION;
+    d.surface = reinterpret_cast<VkSurfaceKHR>(5);
+    d.queueIndex = 1;
+    d.deviceBits = SLNGX_DEVICE_LOW_LATENCY2 | SLNGX_DEVICE_SWAPCHAIN_MAINTENANCE1;
+    d.width = 640, d.height = 360;
+    d.format = VK_FORMAT_B8G8R8A8_UNORM;
+    SlngxPresenter* none = nullptr;
+    CHECK(slngxPresenterCreate(&d, &none) == VK_NOT_READY);
+    CHECK(!none);
+    dev->change([](Device& d) { d.extent = {640, 360}; });
+    Presenter p;
+    CHECK(p.present(1) == VK_SUCCESS);
+    CHECK(p.waitStats([](auto& s) { return s.realPresented == 1; }));
+}
+
 // Neither the end of a presenter nor of one left on a replaced device frees
 // it under a call that is still on it.
 void endWaitsForASleep(bool replaced)
@@ -1650,6 +1673,7 @@ const Test kTests[] = {
     {"an old swapchain waits for its own presents", oldSwapchainWaitsForItsOwn},
     {"a marker that waits holds up no other call", markerHoldsUpNoOtherCall},
     {"the end waits for calls under way", endWaitsForTheMarker},
+    {"a creation refused", creationRefused},
     {"the end waits for a sleep under way", endWaitsForASleepUnderWay},
     {"a replaced device's end waits for a sleep", replacedEndWaitsForASleep},
 #ifdef SLNGX_PRESENT_HOOK_VERSION

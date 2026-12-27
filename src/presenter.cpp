@@ -181,6 +181,8 @@ struct LeftSwapchain
 std::mutex gReflexLock;
 sl::ReflexOptions gReflex{};
 
+struct Door;
+
 } // namespace
 
 struct SlngxPresenter
@@ -215,7 +217,7 @@ struct SlngxPresenter
     // slngxPresenterGetStats) reads it under swapLock. Lock order:
     // swapLock, then gReflexLock or m. gp is held for no other lock and for
     // no wait but gpCv's: a call that waits for swapLock has counted itself
-    // in `uses` instead (Use), so it holds up no call but the end.
+    // at the presenter's door instead (Use), so it holds up no call but the end.
     std::mutex swapLock;
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     std::vector<VkImage> images;
@@ -244,7 +246,7 @@ struct SlngxPresenter
     VkSemaphore sleepSem = VK_NULL_HANDLE;
     uint64_t sleepValue = 0; // the last value a Reflex sleep was given (under swapLock)
 
-    int uses = 0; // calls of the application under way on it (Use; under gp)
+    Door* door = nullptr; // where the application's calls count themselves (Use), once it runs
     // left on a replaced device (abandonPresenter): no call goes there any more
     std::atomic<bool> left{false};
 
@@ -330,38 +332,80 @@ void pacingLog(const char* what, uint64_t id, uint64_t ns)
 }
 #endif
 
-std::mutex gp;                       // guards gPresenter, gCreating, gEnded and every presenter's `uses`
+std::mutex gp;                       // guards gCreating, gEnded, gFreeDoors, and what is written to a Door's `in`
 std::condition_variable gpCv;
-SlngxPresenter* gPresenter = nullptr;
 bool gCreating = false;
 // Presenters ended under the application (slShutdown, a new device): kept
 // until slngxPresenterDestroy, so that their address is not reused while
 // the application still holds the handle.
 std::set<SlngxPresenter*> gEnded;
 
+// The way into the running presenter for the application's calls, without a
+// lock: a call counts itself in `calls`, then looks who is `in`; the end takes
+// the presenter out, then waits for `calls` (waitUses). So either the end sees
+// the call, or the call sees nobody in. The presenter itself may be gone once
+// nobody is in; its door never is: it is given to a later presenter, so that a
+// call that comes late still counts itself on a door. A call that sees nobody
+// in from the start does not count itself: the end waits for none of those.
+struct Door
+{
+    // apart, so that a call that counts itself does not take `in` from the others
+    alignas(64) std::atomic<SlngxPresenter*> in{nullptr};
+    alignas(64) std::atomic<int> calls{0};
+    Door* next = nullptr; // of the free ones
+};
+Door gFirstDoor;
+Door* gFreeDoors = &gFirstDoor;
+std::atomic<Door*> gDoor{&gFirstDoor}; // the last presenter's
+
+SlngxPresenter* running()
+{
+    return gDoor.load()->in.load();
+}
+
+// Under gp: makes it the running presenter.
+void letIn(SlngxPresenter* p)
+{
+    Door* d = gFreeDoors;
+    if (d)
+        gFreeDoors = d->next;
+    else
+        d = new Door;
+    p->door = d;
+    d->in = p;
+    gDoor = d;
+}
+
 // A call on the running presenter: it stays until the call is over (teardown
-// and Destroy wait for `uses`), without gp held meanwhile.
+// and Destroy wait for it: waitUses), without gp held meanwhile.
 class Use
 {
 public:
     Use()
     {
-        std::lock_guard<std::mutex> l(gp);
-        take(gPresenter);
+        Door* d = gDoor.load();
+        if (!d->in.load())
+            return;
+        door = d;
+        door->calls++;
+        p = door->in;
     }
     // the handle's, if it is the running one
-    explicit Use(SlngxPresenter* handle)
+    explicit Use(SlngxPresenter* handle) : Use()
     {
-        std::lock_guard<std::mutex> l(gp);
-        take(handle == gPresenter ? handle : nullptr);
+        if (p != handle)
+            p = nullptr;
     }
     ~Use()
     {
-        if (!p)
+        if (!door)
             return;
+        door->calls--;
+        if (door->in.load())
+            return;
+        // nobody is in: the end may wait for this call
         {
             std::lock_guard<std::mutex> l(gp);
-            p->uses--;
         }
         gpCv.notify_all();
     }
@@ -372,28 +416,35 @@ public:
     SlngxPresenter* get() const { return p; }
 
 private:
-    void take(SlngxPresenter* of)
-    {
-        p = of;
-        if (p)
-            p->uses++;
-    }
+    Door* door = nullptr;
     SlngxPresenter* p = nullptr;
 };
 
 // Waits for the calls under way on a presenter that is no longer the running
-// one, so that none follows.
+// one, so that none follows. One that never ran has no door, and no calls.
 void waitUses(SlngxPresenter* p)
 {
+    if (!p->door)
+        return;
     std::unique_lock<std::mutex> l(gp);
-    gpCv.wait(l, [&] { return p->uses == 0; });
+    gpCv.wait(l, [&] { return p->door->calls == 0; });
+}
+
+// Deletes a presenter that has ended, once no call is under way on it (waitUses).
+void discard(SlngxPresenter* p)
+{
+    {
+        std::lock_guard<std::mutex> l(gp);
+        p->door->next = gFreeDoors;
+        gFreeDoors = p->door;
+    }
+    delete p;
 }
 
 // Whether the handle is the running presenter.
 bool live(SlngxPresenter* p)
 {
-    std::lock_guard<std::mutex> l(gp);
-    return p && p == gPresenter;
+    return p && p == running();
 }
 
 template <class T> T devFn(VkDevice dev, const char* name)
@@ -1791,7 +1842,7 @@ VkResult drain(SlngxPresenter* p, std::unique_lock<std::mutex>& l)
 }
 
 // Stops the thread, releases what is queued and destroys the presenter's
-// Vulkan objects; the struct stays. It is no longer gPresenter.
+// Vulkan objects; the struct stays. It is no longer the running one.
 void teardown(SlngxPresenter* p)
 {
     {
@@ -2070,10 +2121,10 @@ void endPresenter()
     SlngxPresenter* p;
     {
         std::lock_guard<std::mutex> l(gp);
-        p = gPresenter;
+        p = running();
         if (!p)
             return;
-        gPresenter = nullptr;
+        p->door->in = nullptr;
         gEnded.insert(p);
     }
     PLOG_WARN("sl-ngx presenter: still running at the device's end: ending it");
@@ -2085,10 +2136,10 @@ void abandonPresenter()
     SlngxPresenter* p;
     {
         std::lock_guard<std::mutex> l(gp);
-        p = gPresenter;
+        p = running();
         if (!p)
             return;
-        gPresenter = nullptr;
+        p->door->in = nullptr;
         gEnded.insert(p);
     }
     // no Vulkan call and no join: the old device may be lost, and its
@@ -2136,7 +2187,7 @@ SL_NGX_EXPORT VkResult slngxPresenterCreate(const SlngxPresenterDesc* desc, Slng
         return VK_ERROR_INCOMPATIBLE_DRIVER;
     {
         std::lock_guard<std::mutex> l(gp);
-        if (gPresenter || gCreating)
+        if (running() || gCreating)
         {
             PLOG_ERROR("sl-ngx presenter: one is running already");
             return VK_ERROR_INITIALIZATION_FAILED;
@@ -2322,7 +2373,7 @@ SL_NGX_EXPORT VkResult slngxPresenterCreate(const SlngxPresenterDesc* desc, Slng
     p->thread = std::thread(run, p);
     {
         std::lock_guard<std::mutex> l(gp);
-        gPresenter = p;
+        letIn(p);
     }
     *out = p;
     return VK_SUCCESS;
@@ -2574,21 +2625,21 @@ SL_NGX_EXPORT VkResult slngxPresenterGetPresentMode(SlngxPresenter* p, VkPresent
 
 SL_NGX_EXPORT void slngxPresenterDestroy(SlngxPresenter* p)
 {
-    bool running = false, ended = false;
+    bool wasRunning = false, ended = false;
     {
         std::lock_guard<std::mutex> l(gp);
-        if (p && p == gPresenter)
+        if (live(p))
         {
-            running = true;
-            gPresenter = nullptr;
+            wasRunning = true;
+            p->door->in = nullptr;
         }
         else if (p)
             ended = gEnded.erase(p) > 0;
     }
-    if (running)
+    if (wasRunning)
     {
         teardown(p);
-        delete p;
+        discard(p);
         PLOG_INFO("sl-ngx presenter: ended");
     }
     else if (ended)
@@ -2599,7 +2650,7 @@ SL_NGX_EXPORT void slngxPresenterDestroy(SlngxPresenter* p)
         waitUses(p);
         if (p->thread.joinable())
             p->thread.join();
-        delete p;
+        discard(p);
     }
 }
 
