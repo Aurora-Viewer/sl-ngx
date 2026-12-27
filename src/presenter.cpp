@@ -25,7 +25,9 @@
 //
 // Built with -DSLNGX_PACING_LOG, a presenter writes when each present was made
 // and when the display started to show it to the file the environment names
-// in SLNGX_PACING_LOG (tests/pacing.py reads it).
+// in SLNGX_PACING_LOG (tests/pacing.py reads it), and when its copy was
+// submitted, begun and done on the GPU. Built with -DSLNGX_SLOTS=4, it holds
+// one rendered frame more in flight than the three it has otherwise.
 
 #include "internal.h"
 #include "sl/sl_pcl.h"
@@ -74,7 +76,10 @@ using sl::Result;
 namespace
 {
 
-constexpr uint32_t kSlots = 3;
+#ifndef SLNGX_SLOTS
+#define SLNGX_SLOTS 3
+#endif
+constexpr uint32_t kSlots = SLNGX_SLOTS;
 // The presents of one rendered frame: the generated ones by their index, the
 // rendered one's place last, whatever the count.
 constexpr uint32_t kReal = SLNGX_MULTI_MAX, kPresents = kReal + 1;
@@ -143,6 +148,9 @@ struct Slot
     // that present is outstanding
     VkFence presented[kPresents]{};
     bool presentPending[kPresents]{};
+#ifdef SLNGX_PACING_LOG
+    uint64_t ids[kPresents]{}; // the present each timed copy was for
+#endif
 };
 
 // A frame handed over, by slngxPresent or slngxPresentMulti.
@@ -185,6 +193,9 @@ struct SlngxPresenter
     bool lowLatency = false, id2 = false, timing = false, maint1 = false;
 
     PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR surfaceCaps2 = nullptr;
+#ifdef SLNGX_PACING_LOG
+    PFN_vkGetCalibratedTimestampsEXT calibrated = nullptr; // where the device has it enabled
+#endif
 #if SLNGX_HAVE_LL2
     PFN_vkSetLatencySleepModeNV setSleepMode = nullptr;
     PFN_vkLatencySleepNV latencySleep = nullptr;
@@ -243,6 +254,9 @@ struct SlngxPresenter
     bool busy = false, paused = false, stop = false, lost = false, remake = false;
     VkResult failed = VK_SUCCESS;  // an error the presenter cannot go on after
     uint32_t wantW = 0, wantH = 0;
+    // the present mode the next swapchain is made with, one the surface
+    // offers, and this one's (written by the presenter's thread)
+    VkPresentModeKHR wantMode = VK_PRESENT_MODE_FIFO_KHR, mode = VK_PRESENT_MODE_FIFO_KHR;
     SlngxPresenterStats stats{};
     double intervalAvgNs = 0, copyAvgMs = 0;
     Clock::time_point lastReady{};
@@ -283,6 +297,10 @@ struct SlngxPresenter
     std::mutex gateLock;
     SlngxPresentGate gate{};
     bool gateArmed = false;
+    // what the application does around a present (slngxPresenterSetPresentHook):
+    // held from `begin` to the return of `end`, taken before swapLock
+    std::mutex hookLock;
+    SlngxPresentHook hook{};
     // being destroyed: a pace under way returns
     bool ending = false;
 
@@ -293,8 +311,7 @@ namespace
 {
 
 #ifdef SLNGX_PACING_LOG
-// One line: what, the present's id, a time in ns. Under swapLock, which every
-// present and every reading of the shown times holds.
+// One line: what, the present's id, a time in ns.
 void pacingLog(const char* what, uint64_t id, uint64_t ns)
 {
     static std::FILE* f = [] {
@@ -548,13 +565,48 @@ VkCompositeAlphaFlagBitsKHR compositeAlpha(VkCompositeAlphaFlagsKHR supported)
     return VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
 }
 
+// The mode, or FIFO, which every surface has, where the surface does not
+// offer it.
+VkPresentModeKHR offered(const SlngxPresenter* p, VkPresentModeKHR wanted)
+{
+    if (wanted == VK_PRESENT_MODE_FIFO_KHR)
+        return wanted;
+    uint32_t n = 0;
+    vkGetPhysicalDeviceSurfacePresentModesKHR(p->pd, p->desc.surface, &n, nullptr);
+    std::vector<VkPresentModeKHR> modes(n);
+    if (vkGetPhysicalDeviceSurfacePresentModesKHR(p->pd, p->desc.surface, &n, modes.data()) < VK_SUCCESS)
+        n = 0;
+    modes.resize(n);
+    return std::find(modes.begin(), modes.end(), wanted) == modes.end() ? VK_PRESENT_MODE_FIFO_KHR : wanted;
+}
+
+// Whether a present waits for the one before it to be shown, so that the
+// window paces the presenter. On the presenter's thread.
+bool windowPaces(const SlngxPresenter* p)
+{
+    return p->mode == VK_PRESENT_MODE_FIFO_KHR || p->mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+}
+
+const char* modeName(VkPresentModeKHR mode)
+{
+    switch (mode)
+    {
+    case VK_PRESENT_MODE_IMMEDIATE_KHR: return "immediate";
+    case VK_PRESENT_MODE_MAILBOX_KHR: return "mailbox";
+    case VK_PRESENT_MODE_FIFO_RELAXED_KHR: return "FIFO relaxed";
+    default: return "FIFO";
+    }
+}
+
 // Makes (or remakes) the swapchain. The presenter's queue is idle.
 VkResult makeSwapchain(SlngxPresenter* p)
 {
     uint32_t wantW, wantH;
+    VkPresentModeKHR mode;
     {
         std::lock_guard<std::mutex> l(p->m);
         wantW = p->wantW, wantH = p->wantH;
+        mode = p->wantMode;
         p->remake = false;
     }
     VkSurfaceCapabilitiesKHR caps{};
@@ -634,9 +686,10 @@ VkResult makeSwapchain(SlngxPresenter* p)
     ci.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
         ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform;
     ci.compositeAlpha = compositeAlpha(caps.supportedCompositeAlpha);
-    // FIFO: the only mode where every present reaches the display in order
-    // without tearing; the thread's waits space a frame's presents
-    ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    // FIFO, unless the application chose otherwise and generates no frames
+    // (process): the only mode where every present reaches the display in
+    // order without tearing; the thread's waits space a frame's presents
+    ci.presentMode = mode = offered(p, mode);
     ci.clipped = VK_TRUE;
     VkSwapchainKHR sc = VK_NULL_HANDLE;
     {
@@ -718,8 +771,9 @@ VkResult makeSwapchain(SlngxPresenter* p)
     p->stats.swapchainsMade++;
     p->stats.width = extent.width, p->stats.height = extent.height;
     p->stats.presentTiming = swapTiming;
-    PLOG_INFO("sl-ngx presenter: swapchain %ux%u, %u images, Reflex %s, present id2 %s, present timing %s",
-        extent.width, extent.height, n, p->lowLatency ? "on" : "off", id2 ? "on" : "off", swapTiming ? "on" : "off");
+    p->mode = mode;
+    PLOG_INFO("sl-ngx presenter: swapchain %ux%u, %u images, %s, Reflex %s, present id2 %s, present timing %s",
+        extent.width, extent.height, n, modeName(mode), p->lowLatency ? "on" : "off", id2 ? "on" : "off", swapTiming ? "on" : "off");
     return VK_SUCCESS;
 }
 
@@ -729,6 +783,20 @@ void readTimestamps(SlngxPresenter* p, uint32_t slot)
     if (!p->queries || std::none_of(std::begin(s.timed), std::end(s.timed), [](bool t) { return t; }))
         return;
     double ms = 0;
+#ifdef SLNGX_PACING_LOG
+    // the GPU's clock and the log's (CLOCK_MONOTONIC) at one moment
+    uint64_t clocks[2]{};
+    if (p->calibrated)
+    {
+        VkCalibratedTimestampInfoEXT ci[2]{{VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT},
+            {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT}};
+        ci[0].timeDomain = VK_TIME_DOMAIN_DEVICE_EXT;
+        ci[1].timeDomain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_EXT;
+        uint64_t deviation = 0;
+        if (p->calibrated(p->dev, 2, ci, clocks, &deviation) != VK_SUCCESS)
+            clocks[0] = 0;
+    }
+#endif
     // each present separately: a frame with fewer generated images leaves some unwritten
     for (uint32_t h = 0; h < kPresents; h++)
     {
@@ -738,7 +806,15 @@ void readTimestamps(SlngxPresenter* p, uint32_t slot)
         VkResult r = vkGetQueryPoolResults(p->dev, p->queries, (slot * kPresents + h) * 2, 2, sizeof(v), v, sizeof(v[0]),
             VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
         if ((r == VK_SUCCESS || r == VK_NOT_READY) && v[0][1] && v[1][1] && v[1][0] >= v[0][0])
+        {
             ms += (double)(v[1][0] - v[0][0]) * p->tsPeriodNs / 1e6;
+#ifdef SLNGX_PACING_LOG
+            if (clocks[0])
+                for (int e = 0; e < 2; e++)
+                    pacingLog(e ? "copied" : "copying", s.ids[h],
+                        clocks[1] - (uint64_t)((double)(int64_t)(clocks[0] - v[e][0]) * p->tsPeriodNs));
+#endif
+        }
     }
     std::fill(std::begin(s.timed), std::end(s.timed), false);
     std::lock_guard<std::mutex> l(p->m);
@@ -1025,6 +1101,8 @@ bool gateShown(SlngxPresenter* p)
 // block on it with swapLock held. VK_TIMEOUT: the wait was given up (waitOn).
 VkResult waitShown(SlngxPresenter* p)
 {
+    if (!windowPaces(p))
+        return VK_SUCCESS; // a present does not block on the one before
     {
         std::lock_guard<std::mutex> l(p->gateLock);
         if (!p->gateArmed)
@@ -1043,7 +1121,7 @@ VkResult waitShown(SlngxPresenter* p)
 void gatePresent(SlngxPresenter* p)
 {
     std::lock_guard<std::mutex> l(p->gateLock);
-    p->gateArmed = p->gate.present != nullptr;
+    p->gateArmed = p->gate.present && windowPaces(p);
     if (p->gateArmed)
         p->gate.present(p->gate.user);
 }
@@ -1272,6 +1350,11 @@ VkResult showOne(SlngxPresenter* p, uint32_t slot, uint32_t h, uint32_t index, u
     pi.swapchainCount = 1;
     pi.pSwapchains = &p->swapchain;
     pi.pImageIndices = &index;
+    // the application's hook first, without swapLock: what `begin` waits for
+    // holds up no Reflex call
+    std::unique_lock<std::mutex> hook(p->hookLock);
+    if (p->hook.begin)
+        p->hook.begin(p->hook.user);
     gatePresent(p);
     waitStart(p, SLNGX_WINDOW_WAIT_PRESENT);
     {
@@ -1295,6 +1378,9 @@ VkResult showOne(SlngxPresenter* p, uint32_t slot, uint32_t h, uint32_t index, u
             p->timingPending++;
     }
     waitEnd(p);
+    if (p->hook.end)
+        p->hook.end(p->hook.user, r);
+    hook.unlock();
     (void)markerId;
     // a present the presentation engine rejected with these is enqueued all
     // the same (VK_KHR_swapchain_maintenance1), and signals its fence
@@ -1517,6 +1603,13 @@ void process(SlngxPresenter* p, const Frame& f)
         // a rendered frame alone counts as one with a generated one)
         stepNs = std::min(p->intervalAvgNs, 100e6) / (std::max(f.count, 1u) + 1);
         p->stats.presentHalfMs = (float)(stepNs / 1e6);
+        // every generated frame has to be shown, in its turn: FIFO from the
+        // first on, until the application chooses again
+        if (f.count)
+        {
+            p->wantMode = VK_PRESENT_MODE_FIFO_KHR;
+            p->remake |= p->mode != p->wantMode;
+        }
         remake = p->remake;
         paceGate(p, std::chrono::duration<double, std::milli>(ready - taken).count());
     }
@@ -1588,12 +1681,19 @@ void process(SlngxPresenter* p, const Frame& f)
         const bool last = i == f.count;
         const uint32_t h = last ? kReal : i;
         uint32_t index = 0;
+        const uint64_t id = last ? realId : generatedPresentId(realId, i, f.count);
+#ifdef SLNGX_PACING_LOG
+        p->slots[slot].ids[h] = id;
+#endif
         r = copyOne(p, slot, h, last ? f.real : f.generated[i], last ? &f : nullptr, released, index);
         if (r == VK_SUCCESS)
         {
+#ifdef SLNGX_PACING_LOG
+            pacingLog("submitted", id, (uint64_t)std::chrono::nanoseconds(Clock::now().time_since_epoch()).count());
+#endif
             if (i)
                 std::this_thread::sleep_until(ready + std::chrono::nanoseconds((int64_t)(stepNs * i)));
-            r = showOne(p, slot, h, index, last ? realId : generatedPresentId(realId, i, f.count), realId);
+            r = showOne(p, slot, h, index, id, realId);
         }
         if (r != VK_SUCCESS)
         {
@@ -2117,6 +2217,12 @@ SL_NGX_EXPORT VkResult slngxPresenterCreate(const SlngxPresenterDesc* desc, Slng
     }
 #endif
 
+#ifdef SLNGX_PACING_LOG
+    p->calibrated = devFn<PFN_vkGetCalibratedTimestampsEXT>(p->dev, "vkGetCalibratedTimestampsKHR");
+    if (!p->calibrated)
+        p->calibrated = devFn<PFN_vkGetCalibratedTimestampsEXT>(p->dev, "vkGetCalibratedTimestampsEXT");
+#endif
+
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pci.queueFamilyIndex = desc->queueFamily;
@@ -2389,6 +2495,46 @@ SL_NGX_EXPORT VkResult slngxPresenterSetGate(SlngxPresenter* p, const SlngxPrese
     std::lock_guard<std::mutex> l(p->gateLock);
     p->gate = gate ? *gate : SlngxPresentGate{};
     p->gateArmed = false;
+    return VK_SUCCESS;
+}
+
+SL_NGX_EXPORT VkResult slngxPresenterSetPresentHook(SlngxPresenter* p, const SlngxPresentHook* hook)
+{
+    if (!p || (hook && (hook->version != SLNGX_PRESENT_HOOK_VERSION || !hook->begin || !hook->end)))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    const Use use(p);
+    if (!use)
+        return VK_ERROR_DEVICE_LOST;
+    std::lock_guard<std::mutex> l(p->hookLock); // (a present's, from its `begin` to its `end`)
+    p->hook = hook ? *hook : SlngxPresentHook{};
+    return VK_SUCCESS;
+}
+
+SL_NGX_EXPORT VkResult slngxPresenterSetPresentMode(SlngxPresenter* p, VkPresentModeKHR wanted, VkPresentModeKHR* used)
+{
+    if (!p || (wanted != VK_PRESENT_MODE_FIFO_KHR && wanted != VK_PRESENT_MODE_FIFO_RELAXED_KHR &&
+                  wanted != VK_PRESENT_MODE_MAILBOX_KHR && wanted != VK_PRESENT_MODE_IMMEDIATE_KHR))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    const Use use(p);
+    if (!use)
+        return VK_ERROR_DEVICE_LOST;
+    const VkPresentModeKHR mode = offered(p, wanted);
+    if (used)
+        *used = mode;
+    std::lock_guard<std::mutex> l(p->m);
+    p->wantMode = mode;
+    p->remake |= p->mode != mode;
+    return VK_SUCCESS;
+}
+
+SL_NGX_EXPORT VkResult slngxPresenterGetPresentMode(SlngxPresenter* p, VkPresentModeKHR* mode)
+{
+    if (!p || !mode)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (!live(p))
+        return VK_ERROR_DEVICE_LOST;
+    std::lock_guard<std::mutex> l(p->m);
+    *mode = p->mode;
     return VK_SUCCESS;
 }
 

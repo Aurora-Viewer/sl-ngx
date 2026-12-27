@@ -296,6 +296,51 @@ typedef struct SlngxPresentGate
 // ended.
 VkResult slngxPresenterSetGate(SlngxPresenter* presenter, const SlngxPresentGate* gate);
 
+// Around each present. The presenter presents on a thread of its own, at
+// moments the application does not know. An application with something that
+// must not run beside a vkQueuePresentKHR (memory it allocates or frees, a
+// queue another thread uses) keeps the two apart with a hook: `begin` before
+// each present, a generated frame's or a rendered one's, and `end` after it,
+// with what vkQueuePresentKHR returned.
+#define SLNGX_PRESENT_HOOK_VERSION 1
+
+typedef struct SlngxPresentHook
+{
+    uint32_t version;           // SLNGX_PRESENT_HOOK_VERSION
+    void* user;                 // handed to both functions
+    void (*begin)(void* user);
+    void (*end)(void* user, VkResult result);
+} SlngxPresentHook;
+
+// Sets the presenter's hook; null: none. Both functions are called on the
+// presenter's thread, always in pairs, `end` for a present that failed too.
+// A wait in `begin` holds up the present, and neither slReflexSleep nor
+// slPCLSetMarker, which wait for the present alone. The functions call no
+// function of sl-ngx, and wait for no lock that a thread holds while it calls
+// one of the presenter's (slngxPresenterPause waits for the presenter's
+// thread). The hook before is not called again once this returns: it waits
+// for a present under way. From any thread, but not during
+// slngxPresenterDestroy. VK_ERROR_INITIALIZATION_FAILED: a null presenter or
+// function, or another version. VK_ERROR_DEVICE_LOST: the presenter was ended.
+VkResult slngxPresenterSetPresentHook(SlngxPresenter* presenter, const SlngxPresentHook* hook);
+
+// The present mode. A presenter starts with VK_PRESENT_MODE_FIFO_KHR, which
+// generated frames need: each has to be shown, in its turn. An application
+// that generates none (Reflex alone) may choose another: MAILBOX or IMMEDIATE
+// do not hold the rendered frames to the display's refresh, nor has the
+// application's gate (slngxPresenterSetGate) anything to say then, since
+// their presents do not wait for the one before. `used`, which may be null,
+// gets the mode the next frame's swapchain is made with: `wanted`, or FIFO
+// where the surface does not offer it. The first frame handed over with
+// generated ones takes the presenter back to FIFO, where it stays until this
+// is called again. From any thread, but not during slngxPresenterDestroy.
+// VK_ERROR_INITIALIZATION_FAILED: a null presenter, or a mode that is not
+// FIFO, FIFO_RELAXED, MAILBOX or IMMEDIATE. VK_ERROR_DEVICE_LOST: the
+// presenter was ended.
+VkResult slngxPresenterSetPresentMode(SlngxPresenter* presenter, VkPresentModeKHR wanted, VkPresentModeKHR* used);
+// The mode of the swapchain in use now: what a frame limit goes by.
+VkResult slngxPresenterGetPresentMode(SlngxPresenter* presenter, VkPresentModeKHR* mode);
+
 // Several generated frames. DLSS Multi Frame Generation makes up to five
 // frames between two rendered ones, as many as the card allows
 // (slngxGetMultiFrame). Each takes an evaluate of its own, told which one it
@@ -365,6 +410,9 @@ typedef VkResult (*PFN_slngxPresenterPace)(SlngxPresenter*, uint32_t, uint64_t);
 typedef VkResult (*PFN_slngxPresenterGetPace)(SlngxPresenter*, SlngxPresenterPaceStats*);
 typedef VkResult (*PFN_slngxPresenterGetWindow)(SlngxPresenter*, SlngxPresenterWindow*);
 typedef VkResult (*PFN_slngxPresenterSetGate)(SlngxPresenter*, const SlngxPresentGate*);
+typedef VkResult (*PFN_slngxPresenterSetPresentHook)(SlngxPresenter*, const SlngxPresentHook*);
+typedef VkResult (*PFN_slngxPresenterSetPresentMode)(SlngxPresenter*, VkPresentModeKHR, VkPresentModeKHR*);
+typedef VkResult (*PFN_slngxPresenterGetPresentMode)(SlngxPresenter*, VkPresentModeKHR*);
 typedef VkResult (*PFN_slngxGetMultiFrame)(SlngxMultiFrame*);
 typedef VkResult (*PFN_slngxSetGeneratedFrame)(uint32_t, uint32_t, uint32_t);
 typedef VkResult (*PFN_slngxPresentMulti)(SlngxPresenter*, const SlngxPresentFrames*, uint64_t);
