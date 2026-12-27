@@ -18,6 +18,9 @@
 #include "sl/sl_pcl.h"
 #include "sl/sl_reflex.h"
 #include "sl_ngx/present.h"
+#if __has_include("sl_ngx/number.h")
+#include "sl_ngx/number.h"
+#endif
 
 #include <nvsdk_ngx_vk.h>
 #include <nvsdk_ngx_helpers_vk.h>
@@ -1032,6 +1035,353 @@ void endWaitsForTheMarker()
     CHECK(dev->read([](Device& d) { return d.markers; }) > 0);
 }
 
+#ifdef SLNGX_PRESENT_HOOK_VERSION
+
+struct Hook
+{
+    std::atomic<bool> hold{false}, inside{false};
+    std::atomic<int> begun{0}, ended{0};
+    VkResult last = VK_NOT_READY;
+    SlngxPresentHook hook()
+    {
+        SlngxPresentHook h{};
+        h.version = SLNGX_PRESENT_HOOK_VERSION;
+        h.user = this;
+        h.begin = [](void* u) {
+            auto s = static_cast<Hook*>(u);
+            dev->change([](Device& d) { d.events.push_back("begin"); });
+            s->begun++;
+            s->inside = true;
+            while (s->hold)
+                std::this_thread::sleep_for(1ms);
+        };
+        h.end = [](void* u, VkResult r) {
+            auto s = static_cast<Hook*>(u);
+            dev->change([](Device& d) { d.events.push_back("end"); });
+            s->last = r;
+            s->ended++;
+            s->inside = false;
+        };
+        return h;
+    }
+};
+
+// The hook goes around every present, and what it waits for holds up neither
+// a marker nor the window's state.
+void hookGoesAroundEachPresent()
+{
+    Library lib;
+    Hook h;
+    Presenter p;
+    const SlngxPresentHook hook = h.hook();
+    CHECK(slngxPresenterSetPresentHook(p.p, &hook) == VK_SUCCESS);
+    for (int i = 0; i < 4; i++)
+        CHECK(p.present(2) == VK_SUCCESS);
+    CHECK(p.waitStats([](auto& s) { return s.realPresented == 4; }));
+    CHECK(h.begun == 12 && h.ended == 12 && h.last == VK_SUCCESS);
+    CHECK(dev->read([](Device& d) {
+        for (size_t i = 0; i < d.events.size(); i++)
+            if (d.events[i] != (i % 3 == 0 ? "begin" : i % 3 == 1 ? "present" : "end"))
+                return false;
+        return d.events.size() == 36;
+    }));
+
+    auto mark = feature<PFun_slPCLSetMarker>(sl::kFeaturePCL, "slPCLSetMarker");
+    sl::FrameToken& t = token(5);
+    h.hold = true;
+    CHECK(p.present(0) == VK_SUCCESS);
+    while (!h.inside)
+        std::this_thread::sleep_for(1ms);
+    auto letGo = [&] { h.hold = false; };
+    CHECK(returnsWithin(100ms, [&] { mark(sl::PCLMarker::eSimulationStart, t); }, letGo));
+    CHECK(returnsWithin(100ms, [&] { p.window(); }, letGo));
+    CHECK(h.hold);
+    // taking the hook away waits for the present under way
+    std::atomic<bool> away{false};
+    std::thread taker([&] {
+        CHECK(slngxPresenterSetPresentHook(p.p, nullptr) == VK_SUCCESS);
+        away = true;
+    });
+    std::this_thread::sleep_for(50ms);
+    CHECK(!away);
+    letGo();
+    taker.join();
+    CHECK(h.begun == 13 && h.ended == 13);
+    CHECK(p.present(0) == VK_SUCCESS);
+    CHECK(p.waitStats([](auto& s) { return s.realPresented == 6; }));
+    CHECK(h.begun == 13);
+    SlngxPresentHook half = hook;
+    half.end = nullptr;
+    CHECK(slngxPresenterSetPresentHook(p.p, &half) == VK_ERROR_INITIALIZATION_FAILED);
+}
+
+VkPresentModeKHR modeInUse(Presenter& p)
+{
+    VkPresentModeKHR m{};
+    CHECK(slngxPresenterGetPresentMode(p.p, &m) == VK_SUCCESS);
+    return m;
+}
+
+// The mode is the application's until it generates frames.
+void presentModes()
+{
+    Library lib;
+    Presenter p;
+    int asked = 0;
+    SlngxPresentGate gate{SLNGX_GATE_VERSION, &asked, [](void*, uint64_t) -> uint32_t { return 1; },
+        [](void* n) { ++*static_cast<int*>(n); }};
+    CHECK(slngxPresenterSetGate(p.p, &gate) == VK_SUCCESS);
+    auto frame = [&](uint32_t generated) {
+        const uint64_t before = p.stats().realPresented;
+        CHECK(p.present(generated) == VK_SUCCESS);
+        CHECK(p.waitStats([&](auto& s) { return s.realPresented == before + 1; }));
+    };
+    auto shownIn = [] { return dev->read([](Device& d) { return d.swapchains[d.presentedTo]; }); };
+    frame(0);
+    CHECK(shownIn() == VK_PRESENT_MODE_FIFO_KHR && modeInUse(p) == VK_PRESENT_MODE_FIFO_KHR && asked == 1);
+    VkPresentModeKHR used{};
+    CHECK(slngxPresenterSetPresentMode(p.p, VK_PRESENT_MODE_MAILBOX_KHR, &used) == VK_SUCCESS);
+    CHECK(used == VK_PRESENT_MODE_MAILBOX_KHR);
+    frame(0);
+    frame(0);
+    CHECK(shownIn() == VK_PRESENT_MODE_MAILBOX_KHR && modeInUse(p) == VK_PRESENT_MODE_MAILBOX_KHR);
+    CHECK(asked == 1); // the gate has nothing to say there
+    CHECK(p.stats().swapchainsMade == 2);
+    frame(1); // generated frames: FIFO, and it stays
+    CHECK(shownIn() == VK_PRESENT_MODE_FIFO_KHR && asked == 3);
+    frame(0);
+    CHECK(modeInUse(p) == VK_PRESENT_MODE_FIFO_KHR && p.stats().swapchainsMade == 3);
+    // asked for what it has: no swapchain made
+    CHECK(slngxPresenterSetPresentMode(p.p, VK_PRESENT_MODE_FIFO_KHR, nullptr) == VK_SUCCESS);
+    frame(0);
+    CHECK(p.stats().swapchainsMade == 3);
+    dev->change([](Device& d) { d.modes = {VK_PRESENT_MODE_FIFO_KHR}; });
+    CHECK(slngxPresenterSetPresentMode(p.p, VK_PRESENT_MODE_IMMEDIATE_KHR, &used) == VK_SUCCESS);
+    CHECK(used == VK_PRESENT_MODE_FIFO_KHR);
+    frame(0);
+    CHECK(shownIn() == VK_PRESENT_MODE_FIFO_KHR);
+    CHECK(slngxPresenterSetPresentMode(p.p, VK_PRESENT_MODE_SHARED_DEMAND_REFRESH_KHR, &used) ==
+        VK_ERROR_INITIALIZATION_FAILED);
+}
+
+#endif
+
+#ifdef SLNGX_NUMBER_VERSION
+
+VkImage native(uint64_t n) { return reinterpret_cast<VkImage>(n); }
+
+// The names under which no pointer may be left once an evaluate is over.
+bool noImageLeft()
+{
+    for (auto& o : ngx.objects)
+        for (auto& [name, v] : o->v)
+            if (v.kind == 'p' && v.pointer && name.find("Callback") == std::string::npos)
+            {
+                std::printf("  left: %s\n", name.c_str());
+                return false;
+            }
+    return true;
+}
+
+// An input only some applications have reaches NGX under its name, and is
+// gone from its parameters afterwards.
+void furtherInputs()
+{
+    Library lib;
+    options(0);
+    Inputs in;
+    const std::vector<std::pair<sl::BufferType, const char*>> rr = {
+        {sl::kBufferTypeBiasCurrentColorHint, NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask},
+        {sl::kBufferTypeTransparencyLayer, "DLSS.TransparencyLayer"},
+        {sl::kBufferTypeTransparencyLayerOpacity, "DLSS.TransparencyLayerOpacity"},
+        {sl::kBufferTypeColorBeforeTransparency, "DLSSD.ColorBeforeTransparency"},
+        {sl::kBufferTypeScreenSpaceSubsurfaceScatteringGuide, "DLSSD.ScreenSpaceSubsurfaceScatteringGuide"},
+        {sl::kBufferTypeColorBeforeScreenSpaceSubsurfaceScattering, "DLSSD.ColorBeforeScreenSpaceSubsurfaceScattering"},
+        {sl::kBufferTypeColorAfterScreenSpaceSubsurfaceScattering, "DLSSD.ColorAfterScreenSpaceSubsurfaceScattering"},
+        {sl::kBufferTypeDepthOfFieldGuide, "DLSSD.DepthOfFieldGuide"},
+        {sl::kBufferTypeDisocclusionMask, NVSDK_NGX_Parameter_DLSS_DisocclusionMask},
+        {sl::kBufferTypeSpecularMotionVectors, "GBuffer.SpecularMvec"},
+        {sl::kBufferTypeParticleHint, "IsParticleMask"},
+        {sl::kBufferTypeAnimatedTextureHint, "AnimatedTextureMask"},
+    };
+    // none of them tagged: none handed on, and nothing said
+    CHECK(oneFrame(sl::kFeatureDLSS_RR, 1, 0, in) == sl::Result::eOk);
+    for (auto& [type, name] : rr)
+        CHECK(!ngx.evaluated.back().image(name));
+    CHECK(!said("further inputs"));
+    for (auto& [type, name] : rr)
+        in.images.emplace(type, image(200 + type, 640, 360, VK_FORMAT_R16_SFLOAT));
+    CHECK(oneFrame(sl::kFeatureDLSS_RR, 2, 0, in) == sl::Result::eOk);
+    const Call& c = ngx.evaluated.back();
+    for (auto& [type, name] : rr)
+        if (c.image(name) != native(200 + type))
+        {
+            std::printf("  %s did not come through\n", name);
+            gFailed++;
+        }
+    CHECK(c.number(NVSDK_NGX_Parameter_DLSS_TransparencyLayer_Subrect_Base_X) == 3);
+    CHECK(c.number(NVSDK_NGX_Parameter_DLSSD_DepthOfFieldGuide_Subrect_Base_Y) == 2);
+    CHECK(c.number(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_SubrectBase_X) == 3);
+    CHECK(c.number(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_SubrectBase_Y) == 2);
+    CHECK(c.image(NVSDK_NGX_Parameter_Color) == native(1));
+    CHECK(noImageLeft());
+    CHECK(said("Ray Reconstruction's further inputs: current colour bias, transparency layer"));
+
+    CHECK(oneFrame(sl::kFeatureDLSS, 3, 0, in) == sl::Result::eOk);
+    CHECK(ngx.evaluated.back().image(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask) == native(229));
+    CHECK(!ngx.evaluated.back().image("DLSS.TransparencyLayer"));
+    CHECK(noImageLeft());
+
+    in.images.emplace(sl::kBufferTypeUIColorAndAlpha, image(223, 1280, 720, VK_FORMAT_R8G8B8A8_UNORM));
+    in.images.emplace(sl::kBufferTypeUIAlpha, image(269, 1280, 720, VK_FORMAT_R8_UNORM));
+    CHECK(oneFrame(sl::kFeatureDLSS_G, 4, 0, in) == sl::Result::eOk);
+    CHECK(ngx.evaluated.back().image(NVSDK_NGX_DLSSG_Parameter_UI) == native(223));
+    CHECK(ngx.evaluated.back().image(NVSDK_NGX_DLSSG_Parameter_UIAlpha) == native(269));
+    CHECK(ngx.evaluated.back().number(NVSDK_NGX_DLSSG_Parameter_UISubrectBaseX) == 3);
+    CHECK(ngx.evaluated.back().number(NVSDK_NGX_DLSSG_Parameter_UISubrectWidth) == 1277);
+    CHECK(noImageLeft());
+}
+
+VkResult setNumber(uint32_t viewport, sl::Feature feature, const char* name, uint32_t type, double v, bool atCreate = false)
+{
+    SlngxNgxNumber n{};
+    n.version = SLNGX_NUMBER_VERSION;
+    n.feature = feature;
+    n.name = name;
+    n.type = type;
+    n.atCreate = atCreate;
+    if (type == SLNGX_NUMBER_FLOAT)
+        n.value.f = (float)v;
+    else
+        n.value.u = (uint32_t)(int32_t)v;
+    return slngxSetNgxNumber(viewport, &n);
+}
+
+const char* const kLite = NVSDK_NGX_DLSSG_Parameter_LiteCandidateBlendingEnabled;
+const char* const kEdge = NVSDK_NGX_DLSSG_Parameter_MinRelativeLinearDepthObjectSeparation;
+const char* const kScale = NVSDK_NGX_DLSSG_Parameter_LinearizedDepth_Scale;
+
+// With no numbers set everything goes through the one shared object.
+void noNumbersNothingNew()
+{
+    Library lib;
+    options(0);
+    Inputs in;
+    uint32_t n = 0;
+    for (auto f : {sl::kFeatureDLSS, sl::kFeatureDLSS_RR, sl::kFeatureDLSS_G, sl::kFeatureDLSS_G})
+        CHECK(oneFrame(f, ++n, 0, in) == sl::Result::eOk);
+    CHECK(ngx.handedOut == 1);
+    for (auto& c : ngx.evaluated)
+        CHECK(c.object == ngx.objects[0].get());
+    CHECK(ngx.made.size() == 3);
+    CHECK(ngx.evaluated.back().number(kEdge) == 40); // NVIDIA's own default
+}
+
+// A number reaches the feature it is for, made and evaluated, and no other.
+void numbersReachTheirFeature()
+{
+    Library lib;
+    options(0), options(1);
+    Inputs in;
+    uint32_t n = 0;
+    auto fg = [&](uint32_t viewport) {
+        CHECK(oneFrame(sl::kFeatureDLSS_G, ++n, viewport, in) == sl::Result::eOk);
+        return ngx.evaluated.back();
+    };
+    CHECK(!fg(0).has(kLite));
+    CHECK(ngx.made.size() == 1);
+    CHECK(setNumber(0, sl::kFeatureDLSS_G, kLite, SLNGX_NUMBER_UINT, 1, true) == VK_SUCCESS);
+    CHECK(fg(0).number(kLite) == 1);
+    CHECK(ngx.made.size() == 2 && ngx.made.back().number(kLite) == 1); // made again
+    CHECK(fg(0).number(kLite) == 1 && ngx.made.size() == 2);           // once
+    CHECK(!fg(1).has(kLite) && !ngx.made.back().has(kLite));           // not the other viewport's
+    CHECK(oneFrame(sl::kFeatureDLSS, ++n, 0, in) == sl::Result::eOk);
+    CHECK(!ngx.evaluated.back().has(kLite));                           // nor another feature's
+
+    // one read at each evaluate makes nothing again
+    const size_t made = ngx.made.size();
+    CHECK(setNumber(0, sl::kFeatureDLSS_G, kScale, SLNGX_NUMBER_FLOAT, 0.1) == VK_SUCCESS);
+    CHECK(fg(0).number(kScale) == (double)0.1f && ngx.made.size() == made);
+    // the edge setting, which NVIDIA's helper writes itself
+    CHECK(setNumber(0, sl::kFeatureDLSS_G, kEdge, SLNGX_NUMBER_FLOAT, 4) == VK_SUCCESS);
+    CHECK(fg(0).number(kEdge) == 4 && fg(1).number(kEdge) == 40);
+    CHECK(!said("does not reach NGX"));
+
+    // taken back: gone from NGX's parameters, not left at 0
+    CHECK(setNumber(0, sl::kFeatureDLSS_G, kLite, SLNGX_NUMBER_NONE, 0) == VK_SUCCESS);
+    CHECK(!fg(0).has(kLite) && ngx.made.size() == made + 1 && !ngx.made.back().has(kLite));
+    CHECK(ngx.evaluated.back().number(kEdge) == 4); // the others stay
+    // freed with the feature
+    CHECK(slFreeResources(sl::kFeatureDLSS_G, sl::ViewportHandle(0)) == sl::Result::eOk);
+    CHECK(!fg(0).has(kScale) && ngx.evaluated.back().number(kEdge) == 40);
+    // and a new one after that is seen as new
+    CHECK(setNumber(0, sl::kFeatureDLSS_G, kLite, SLNGX_NUMBER_UINT, 1, true) == VK_SUCCESS);
+    fg(0);
+    CHECK(ngx.made.back().number(kLite) == 1);
+
+    // for the upscalers too
+    CHECK(setNumber(1, sl::kFeatureDLSS_RR, "DLSSD.Something", SLNGX_NUMBER_INT, -3, true) == VK_SUCCESS);
+    CHECK(oneFrame(sl::kFeatureDLSS_RR, ++n, 1, in) == sl::Result::eOk);
+    CHECK(ngx.made.back().number("DLSSD.Something") == -3 && ngx.evaluated.back().number("DLSSD.Something") == -3);
+    CHECK(noImageLeft());
+}
+
+// A number changed between a rendered frame's generated ones waits for the next.
+void numberChangedWithinASet()
+{
+    Library lib;
+    options(0);
+    Inputs in;
+    uint32_t n = 0;
+    auto set = [&](uint32_t from, uint32_t to) {
+        sl::FrameToken& t = token(++n);
+        constants(t, 0), tag(t, 0, in.images);
+        for (uint32_t i = from; i <= to; i++)
+        {
+            CHECK(slngxSetGeneratedFrame(0, i, 3) == VK_SUCCESS);
+            CHECK(evaluate(sl::kFeatureDLSS_G, t, 0) == sl::Result::eOk);
+        }
+    };
+    set(1, 1);
+    CHECK(setNumber(0, sl::kFeatureDLSS_G, kLite, SLNGX_NUMBER_UINT, 1, true) == VK_SUCCESS);
+    set(2, 3);
+    CHECK(ngx.made.size() == 1);
+    set(1, 3);
+    CHECK(ngx.made.size() == 2);
+}
+
+// What NGX says itself is not set, and what goes wrong is told.
+void numbersRefused()
+{
+    Library lib;
+    options(0);
+    const auto fg = sl::kFeatureDLSS_G;
+    for (const char* name : {NVSDK_NGX_DLSSG_Parameter_MultiFrameCountMax, NVSDK_NGX_DLSSG_Parameter_MultiFrameCount,
+             NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, NVSDK_NGX_Parameter_FrameGeneration_Available,
+             NVSDK_NGX_Parameter_DLSSOptimalSettingsCallback})
+        CHECK(setNumber(0, fg, name, SLNGX_NUMBER_UINT, 9) == VK_ERROR_NOT_PERMITTED_KHR);
+    CHECK(setNumber(0, fg, "", SLNGX_NUMBER_UINT, 1) == VK_ERROR_INITIALIZATION_FAILED);
+    CHECK(setNumber(0, fg, "a", 4, 1) == VK_ERROR_INITIALIZATION_FAILED);
+    CHECK(setNumber(0, sl::kFeatureReflex, "a", SLNGX_NUMBER_UINT, 1) == VK_ERROR_INITIALIZATION_FAILED);
+    CHECK(setNumber(0, fg, "never set", SLNGX_NUMBER_NONE, 0) == VK_SUCCESS);
+    CHECK(ngx.objects.size() == 1); // nothing kept for any of these
+    SlngxMultiFrame most{SLNGX_MULTI_VERSION, 0};
+    CHECK(slngxGetMultiFrame(&most) == VK_SUCCESS && most.maxGenerated == 5);
+    // one that the helper writes over: said, once
+    Inputs in;
+    CHECK(setNumber(0, fg, NVSDK_NGX_DLSSG_Parameter_CameraNear, SLNGX_NUMBER_FLOAT, 77) == VK_SUCCESS);
+    CHECK(oneFrame(fg, 1, 0, in) == sl::Result::eOk);
+    CHECK(said("DLSSG.CameraNear does not reach NGX"));
+    ngx.noMoreObjects = true;
+    CHECK(setNumber(1, fg, "b", SLNGX_NUMBER_UINT, 1) == VK_ERROR_OUT_OF_HOST_MEMORY);
+    CHECK(oneFrame(fg, 2, 0, in) == sl::Result::eOk);
+    ngx.noMoreObjects = false;
+    slShutdown();
+    CHECK(ngx.objects.empty());
+}
+
+#endif
+
 struct Test
 {
     const char* name;
@@ -1047,6 +1397,17 @@ const Test kTests[] = {
     {"an old swapchain destroyed at the end", oldSwapchainDestroyedAtTheEnd},
     {"a marker that waits holds up no other call", markerHoldsUpNoOtherCall},
     {"the end waits for calls under way", endWaitsForTheMarker},
+#ifdef SLNGX_PRESENT_HOOK_VERSION
+    {"the present hook", hookGoesAroundEachPresent},
+    {"present modes", presentModes},
+#endif
+#ifdef SLNGX_NUMBER_VERSION
+    {"further inputs", furtherInputs},
+    {"no numbers, nothing new", noNumbersNothingNew},
+    {"numbers reach their feature", numbersReachTheirFeature},
+    {"a number changed within a set", numberChangedWithinASet},
+    {"numbers refused", numbersRefused},
+#endif
 };
 
 } // namespace

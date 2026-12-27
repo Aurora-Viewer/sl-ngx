@@ -2,7 +2,7 @@
 // only, on a real NVIDIA Vulkan device. Upscales a flat colour and checks
 // the output took it on.
 //
-//   tests/smoke <model folder> [rr|rr-guides|both|abandon|fg|fg-multi|fg-abandon|fg-evaluate-fails|fg-fails-run|optimal-refused|exposure|auto-exposure|late-exposure|late-submit]
+//   tests/smoke <model folder> [rr|rr-guides|both|abandon|fg|fg-multi|fg-abandon|fg-evaluate-fails|fg-fails-run|optimal-refused|exposure|auto-exposure|late-exposure|late-submit|rr-inputs|dlss-bias|fg-numbers]
 // "rr-guides" runs Ray Reconstruction with its two optional guides tagged,
 // the reflections' hit distance and the responsivity mask, each for the first
 // half of the run: the log must name both while they are tagged, neither once
@@ -38,6 +38,14 @@
 // more. "late-submit" holds back the command buffer that replaces the
 // Quality feature while ten frame tokens are taken: the feature must be kept
 // all that time, and be released at the first token after the GPU ran it.
+// "rr-inputs" runs Ray Reconstruction with the further inputs of its that
+// only some applications have (a transparency layer, a particle mask and so
+// on) tagged for the first half of the run, "dlss-bias" DLSS with its
+// current colour bias: the log must name them once, then once that there are
+// none. "fg-numbers" sets numbers of NGX's (slngxSetNgxNumber): the lighter
+// blending from the first frame, the edge setting from the third, the
+// blending taken back at the fifth, which makes the feature again; and what
+// NGX says itself must be refused.
 // Exit 0: every run wrote the input colour. Exit 2: not supported here.
 #include <vulkan/vulkan.h>
 
@@ -45,6 +53,7 @@
 #include "sl/sl_dlss.h"
 #include "sl/sl_dlss_d.h"
 #include "sl/sl_helpers_vk.h"
+#include "sl_ngx/number.h"
 #include "sl_ngx/present.h"
 
 #include <algorithm>
@@ -180,6 +189,9 @@ static int optimalAgain;     // "the optimal settings query works again" lines
 static int guidesOn;         // "optional guides" lines that name both as tagged
 static int guidesOff;        // "optional guides" lines that name neither
 static int replacedReleased; // "a replaced feature released" lines
+static int inputsOn;         // "further inputs" lines that name some
+static int inputsOff;        // "further inputs: none" lines
+static int notReached;       // "does not reach NGX" lines
 
 static void logMessage(sl::LogType type, const char* msg)
 {
@@ -192,6 +204,10 @@ static void logMessage(sl::LogType type, const char* msg)
         guidesOn++;
     if (std::strstr(msg, "optional guides: hit distance none, responsivity mask none"))
         guidesOff++;
+    if (std::strstr(msg, "'s further inputs: "))
+        (std::strstr(msg, "'s further inputs: none") ? inputsOff : inputsOn)++;
+    if (std::strstr(msg, "does not reach NGX"))
+        notReached++;
     if (std::strstr(msg, "sl-ngx: frame generation made"))
         fgMade++;
     if (std::strstr(msg, "sl-ngx: NGX frame generation failed"))
@@ -216,7 +232,8 @@ static void logMessage(sl::LogType type, const char* msg)
 // Frame generation: the same flat frame twice over, with no motion, so the
 // frame NGX puts between them must be that frame again.
 // `free`: the feature freed at the end, else left on this device.
-static int frameGeneration(VkQueue queue, uint32_t family, bool free = true, int refusals = 0)
+// `numbers`: NGX's numbers set on the way ("fg-numbers").
+static int frameGeneration(VkQueue queue, uint32_t family, bool free = true, int refusals = 0, bool numbers = false)
 {
     std::printf("--- Frame Generation\n");
     sl::AdapterInfo adapter{};
@@ -349,6 +366,32 @@ static int frameGeneration(VkQueue queue, uint32_t family, bool free = true, int
         SL(slSetConstants(c, *token, viewport));
         VK(vkBeginCommandBuffer(cmd, &begin));
         SL(slSetTagForFrame(*token, viewport, tags, 3, (sl::CommandBuffer*)cmd));
+        if (numbers)
+        {
+            const char* lite = "DLSSG.LiteCandidateBlendingEnabled";
+            const auto set = [&](const char* name, uint32_t type, uint32_t atCreate, float v) {
+                SlngxNgxNumber x{SLNGX_NUMBER_VERSION, sl::kFeatureDLSS_G, name, type, atCreate, {}};
+                if (type == SLNGX_NUMBER_FLOAT)
+                    x.value.f = v;
+                else
+                    x.value.u = (uint32_t)v;
+                const VkResult r = slngxSetNgxNumber((uint32_t)viewport, &x);
+                std::printf("frame %u, %s (type %u) to %g: %d\n", frame, name, type, v, (int)r);
+                return r;
+            };
+            if (frame == 0)
+            {
+                for (const char* own : {"DLSSG.MultiFrameCountMax", "FrameInterpolation.Available"})
+                    if (set(own, SLNGX_NUMBER_UINT, 0, 5) != VK_ERROR_NOT_PERMITTED_KHR)
+                        bad++;
+                if (set(lite, SLNGX_NUMBER_UINT, 1, 1) != VK_SUCCESS)
+                    bad++;
+            }
+            if (frame == 2 && set("DLSSG.MinRelativeLinearDepthObjectSeparation", SLNGX_NUMBER_FLOAT, 0, 4) != VK_SUCCESS)
+                bad++;
+            if (frame == 4 && set(lite, SLNGX_NUMBER_NONE, 1, 0) != VK_SUCCESS)
+                bad++;
+        }
         if (frame == 0)
             SL(slAllocateResources((sl::CommandBuffer*)cmd, sl::kFeatureDLSS_G, viewport));
         if (refusals && frame == 0)
@@ -431,6 +474,12 @@ static int frameGeneration(VkQueue queue, uint32_t family, bool free = true, int
             bad++;
         // the second line is the 601st refusal's, with its count
         if (refusals == 601 && fg601 != 1)
+            bad++;
+    }
+    if (numbers)
+    {
+        std::printf("features made: %d (want 2), numbers that did not come through: %d (want 0)\n", fgMade, notReached);
+        if (fgMade != 2 || notReached)
             bad++;
     }
     if (free)
@@ -688,12 +737,14 @@ int main(int argc, char** argv)
 {
     if (argc < 2)
     {
-        std::fprintf(stderr, "usage: %s <model folder> [rr|rr-guides|both|abandon|fg|fg-multi|fg-abandon|fg-evaluate-fails|fg-fails-run|optimal-refused|exposure|auto-exposure|late-exposure|late-submit]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <model folder> [rr|rr-guides|both|abandon|fg|fg-multi|fg-abandon|fg-evaluate-fails|fg-fails-run|optimal-refused|exposure|auto-exposure|late-exposure|late-submit|rr-inputs|dlss-bias|fg-numbers]\n", argv[0]);
         return 1;
     }
     std::vector<sl::Feature> features = {sl::kFeatureDLSS};
     const bool rrGuides = argc > 2 && std::strcmp(argv[2], "rr-guides") == 0;
-    if (rrGuides || (argc > 2 && std::strcmp(argv[2], "rr") == 0))
+    const bool rrInputs = argc > 2 && std::strcmp(argv[2], "rr-inputs") == 0;
+    const bool further = rrInputs || (argc > 2 && std::strcmp(argv[2], "dlss-bias") == 0);
+    if (rrGuides || rrInputs || (argc > 2 && std::strcmp(argv[2], "rr") == 0))
         features = {sl::kFeatureDLSS_RR};
     else if (argc > 2 && std::strcmp(argv[2], "both") == 0)
         features = {sl::kFeatureDLSS_RR, sl::kFeatureDLSS};
@@ -702,7 +753,8 @@ int main(int argc, char** argv)
     const bool fgFailsRun = argc > 2 && std::strcmp(argv[2], "fg-fails-run") == 0;
     const bool optimalRefused = argc > 2 && std::strcmp(argv[2], "optimal-refused") == 0;
     const bool fgMulti = argc > 2 && std::strcmp(argv[2], "fg-multi") == 0;
-    const bool fg = fgAbandon || fgMulti || fgFails || fgFailsRun || (argc > 2 && std::strcmp(argv[2], "fg") == 0);
+    const bool fgNumbers = argc > 2 && std::strcmp(argv[2], "fg-numbers") == 0;
+    const bool fg = fgNumbers || fgAbandon || fgMulti || fgFails || fgFailsRun || (argc > 2 && std::strcmp(argv[2], "fg") == 0);
     if (fg)
         features = {sl::kFeatureDLSS_G};
     const bool exposure = argc > 2 && std::strcmp(argv[2], "exposure") == 0;
@@ -861,7 +913,7 @@ int main(int argc, char** argv)
             std::puts(r == 0 ? "PASS" : r == 2 ? "not supported" : "FAIL: see above");
             return r;
         }
-        int r = frameGeneration(queue, family, !fgAbandon, fgFails ? 1 : fgFailsRun ? 601 : 0);
+        int r = frameGeneration(queue, family, !fgAbandon, fgFails ? 1 : fgFailsRun ? 601 : 0, fgNumbers);
         if (fgAbandon && r == 0)
         {
             // the first device is kept, its feature left on it, and a
@@ -878,6 +930,8 @@ int main(int argc, char** argv)
                                         "not once, or the generated frame is not the input\n"
                            : fgFails ? "FAIL: the refused evaluate did not say eErrorComputeFailed, or the generated "
                                      "frame is not the input\n"
+                           : fgNumbers ? "FAIL: a number was not taken, or one of NGX's own was, or the generated frame "
+                                       "is not the input\n"
                                    : "FAIL: the generated frame is not the input\n";
         std::fputs(r == 0 ? "PASS\n" : r == 2 ? "not supported\n" : fail, stdout);
         return r;
@@ -951,6 +1005,9 @@ int main(int argc, char** argv)
     Image normals = makeImage(renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT, in, VK_IMAGE_ASPECT_COLOR_BIT);
     Image hitDistance = makeImage(renderW, renderH, VK_FORMAT_R16_SFLOAT, in, VK_IMAGE_ASPECT_COLOR_BIT);
     Image responsivity = makeImage(renderW, renderH, VK_FORMAT_R16_SFLOAT, in, VK_IMAGE_ASPECT_COLOR_BIT);
+    // nothing in any mask, no layer, and the colour itself where a "before" is wanted
+    Image none = makeImage(renderW, renderH, VK_FORMAT_R16_SFLOAT, in, VK_IMAGE_ASPECT_COLOR_BIT);
+    Image noLayer = makeImage(renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT, in, VK_IMAGE_ASPECT_COLOR_BIT);
     Image exposureImage = makeImage(1, 1, VK_FORMAT_R32_SFLOAT, in, VK_IMAGE_ASPECT_COLOR_BIT);
     Image output = makeImage(outW, outH, VK_FORMAT_R16G16B16A16_SFLOAT,
         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
@@ -1014,12 +1071,14 @@ int main(int argc, char** argv)
     clear(hitDistance, {{10, 0, 0, 0}});
     clear(responsivity, {{1, 0, 0, 0}});
     clear(exposureImage, {{1, 0, 0, 0}});
+    clear(none, {{0, 0, 0, 0}});
+    clear(noLayer, {{0, 0, 0, 0}});
     clear(output, {{0, 0, 0, 0}});
     barrier(cmd, depth, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkClearDepthStencilValue far{1.0f, 0};
     VkImageSubresourceRange drange{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
     vkCmdClearDepthStencilImage(cmd, depth.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &far, 1, &drange);
-    for (Image* im : {&color, &motion, &albedo, &specular, &normals, &hitDistance, &responsivity, &exposureImage})
+    for (Image* im : {&color, &motion, &albedo, &specular, &normals, &hitDistance, &responsivity, &exposureImage, &none, &noLayer})
         barrier(cmd, *im, C, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     barrier(cmd, depth, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -1031,7 +1090,7 @@ int main(int argc, char** argv)
                  rOut = resourceOf(output, VK_IMAGE_LAYOUT_GENERAL), rAlbedo = resourceOf(albedo, RO),
                  rSpec = resourceOf(specular, RO), rNormals = resourceOf(normals, RO),
                  rHit = resourceOf(hitDistance, RO), rResponsivity = resourceOf(responsivity, RO),
-                 rExposure = resourceOf(exposureImage, RO);
+                 rExposure = resourceOf(exposureImage, RO), rNone = resourceOf(none, RO), rNoLayer = resourceOf(noLayer, RO);
     const auto L = sl::ResourceLifecycle::eValidUntilEvaluate;
     sl::Extent inExt{0, 0, renderW, renderH}, outExt{0, 0, outW, outH};
     std::vector<sl::ResourceTag> tags = {
@@ -1054,6 +1113,23 @@ int main(int argc, char** argv)
         // last, so that they can be dropped halfway
         tags.push_back(sl::ResourceTag(&rHit, sl::kBufferTypeSpecularHitDistance, L, &inExt));
         tags.push_back(sl::ResourceTag(&rResponsivity, sl::kBufferTypeResponsivityMask, L, &inExt));
+    }
+    const size_t plainTags = tags.size();
+    if (further)
+        tags.push_back(sl::ResourceTag(&rNone, sl::kBufferTypeBiasCurrentColorHint, L, &inExt));
+    if (rrInputs)
+    {
+        for (auto type : {sl::kBufferTypeTransparencyLayer, sl::kBufferTypeTransparencyLayerOpacity,
+                 sl::kBufferTypeScreenSpaceSubsurfaceScatteringGuide})
+            tags.push_back(sl::ResourceTag(&rNoLayer, type, L, &inExt));
+        for (auto type : {sl::kBufferTypeColorBeforeTransparency,
+                 sl::kBufferTypeColorBeforeScreenSpaceSubsurfaceScattering,
+                 sl::kBufferTypeColorAfterScreenSpaceSubsurfaceScattering})
+            tags.push_back(sl::ResourceTag(&rColor, type, L, &inExt));
+        for (auto type : {sl::kBufferTypeDepthOfFieldGuide, sl::kBufferTypeDisocclusionMask, sl::kBufferTypeParticleHint,
+                 sl::kBufferTypeAnimatedTextureHint})
+            tags.push_back(sl::ResourceTag(&rNone, type, L, &inExt));
+        tags.push_back(sl::ResourceTag(&rMotion, sl::kBufferTypeSpecularMotionVectors, L, &inExt));
     }
 
     sl::Constants c{};
@@ -1130,6 +1206,8 @@ int main(int argc, char** argv)
             std::printf("performance: render %ux%u\n", w, h);
             if (rrGuides)
                 tags.resize(tags.size() - 2);
+            if (further)
+                tags.resize(plainTags);
             inExt = {0, 0, w, h};
             for (auto& t : tags)
                 if (t.type != sl::kBufferTypeScalingOutputColor && t.type != sl::kBufferTypeExposure)
@@ -1208,6 +1286,13 @@ int main(int argc, char** argv)
     {
         std::printf("optional guides named: %d, then not: %d (want 1, 1)\n", guidesOn, guidesOff);
         if (guidesOn != 1 || guidesOff != 1)
+            bad++;
+    }
+
+    if (further)
+    {
+        std::printf("further inputs named: %d, then none: %d (want 1, 1)\n", inputsOn, inputsOff);
+        if (inputsOn != 1 || inputsOff != 1)
             bad++;
     }
 
