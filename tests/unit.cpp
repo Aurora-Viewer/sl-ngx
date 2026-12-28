@@ -1945,6 +1945,24 @@ void averageAfterALateFrame()
         CHECK(p.releasedUpTo(p.frame));
     }
     CHECK(p.stats().intervalMs < before * 1.2);
+    // nor once a hitch or a pause came between
+    const auto late = [&](std::vector<Clock::duration> each) {
+        for (const auto t : each)
+        {
+            std::this_thread::sleep_for(t);
+            CHECK(p.present(5) == VK_SUCCESS);
+            CHECK(p.releasedUpTo(p.frame));
+        }
+    };
+    averageAfter(p, 40, 20ms);
+    late({180ms, 180ms, 180ms, 260ms, 180ms, 180ms, 180ms});
+    CHECK(p.stats().intervalMs < before * 1.5);
+    averageAfter(p, 40, 20ms);
+    late({180ms, 180ms, 180ms});
+    CHECK(slngxPresenterPause(p.p) == VK_SUCCESS);
+    slngxPresenterResume(p.p);
+    late({20ms, 180ms, 180ms, 180ms});
+    CHECK(p.stats().intervalMs < before * 1.5);
     // (with one generated frame a tenth of it counts)
     CHECK(p.waitStats([&](auto& s) { return s.realPresented == p.frame; }));
     std::this_thread::sleep_for(180ms);

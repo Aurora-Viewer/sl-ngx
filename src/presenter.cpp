@@ -1707,14 +1707,17 @@ void process(SlngxPresenter* p, const Frame& f)
             // a pause or a hitch is not the frame rate. Nor are a few late
             // frames before a set of several, whose presents the average
             // spreads: each counts as half as long again at most
-            const bool rate = iv < 250e6;
-            const double most = p->intervalAvgNs * kLateFrame;
-            if (f.count < 2 || !p->intervalAvgNs || iv <= most)
-                p->lateFrames = 0;
-            else if (p->lateFrames < kLateFrames)
-                p->lateFrames++, iv = most;
-            if (rate)
+            if (iv < 250e6)
+            {
+                const double most = p->intervalAvgNs * kLateFrame;
+                if (f.count < 2 || !p->intervalAvgNs || iv <= most)
+                    p->lateFrames = 0;
+                else if (p->lateFrames < kLateFrames)
+                    p->lateFrames++, iv = most;
                 p->intervalAvgNs = p->intervalAvgNs ? p->intervalAvgNs * 0.9 + iv * 0.1 : iv;
+            }
+            else
+                p->lateFrames = 0;
         }
         p->lastReady = ready;
         p->haveLastReady = true;
@@ -2457,9 +2460,10 @@ VkResult handOver(SlngxPresenter* p, const Frame& f, uint64_t timeoutNs)
     if (!live(p))
         return VK_ERROR_DEVICE_LOST;
     std::unique_lock<std::mutex> l(p->m);
-    const bool again = p->refusedFrames && p->refusedReady == f.ready && p->refusedValue == f.readyValue;
+    // (asked with `m` held: a wait lets it go)
+    auto again = [&] { return p->refusedFrames && p->refusedReady == f.ready && p->refusedValue == f.readyValue; };
     auto notTaken = [&] {
-        if (!again)
+        if (!again())
             p->refusedFrames++;
         p->refusedReady = f.ready, p->refusedValue = f.readyValue;
         return VK_TIMEOUT;
@@ -2496,7 +2500,7 @@ VkResult handOver(SlngxPresenter* p, const Frame& f, uint64_t timeoutNs)
     if (VkResult r = refused(); r != VK_SUCCESS)
         return r;
     p->queued.push_back(f);
-    p->queued.back().refusedBefore = p->refusedFrames - (again ? 1 : 0);
+    p->queued.back().refusedBefore = p->refusedFrames - (again() ? 1 : 0);
     p->refusedFrames = 0;
     p->queued.back().queuedAt = Clock::now();
     // FIFO from the first generated frame on, until the application chooses again
@@ -2564,6 +2568,7 @@ SL_NGX_EXPORT void slngxPresenterResume(SlngxPresenter* p)
         std::lock_guard<std::mutex> l(p->m);
         p->paused = false;
         p->haveLastReady = false;
+        p->lateFrames = 0;
         // the pace starts over: the frames before the pause say nothing
         p->haveBusyEnd = false;
         p->pacing = false;
