@@ -397,7 +397,14 @@ typedef struct SlngxPresentFrames
     uint64_t releasedValue;
 } SlngxPresentFrames;
 
-// As slngxPresent, and mixed with it at will.
+// As slngxPresent, and mixed with it at will. With two or more generated
+// frames, one still not taken up after `timeoutNs` (not 0) is taken all the
+// same, unless two wait already or the window takes no frames
+// (slngxPresenterGetWindow). While two wait and the first of them is `ready`,
+// the frame in hand gives up its generated frames it has not begun, where it
+// has two or more, and its rendered frame comes next. So up to three frames'
+// images may be the presenter's at once; `released` says when each is the
+// caller's again, as ever.
 VkResult slngxPresentMulti(SlngxPresenter* presenter, const SlngxPresentFrames* frames, uint64_t timeoutNs);
 
 typedef VkResult (*PFN_slngxPresenterCreate)(const SlngxPresenterDesc*, SlngxPresenter**);

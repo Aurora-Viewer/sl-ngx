@@ -112,6 +112,7 @@ struct Device
     bool inPresent = false, waiterHeld = false;
     VkSwapchainKHR presentedTo = VK_NULL_HANDLE;
     std::vector<std::string> events; // "begin", "present", "end"
+    std::vector<uint64_t> presentIds;
 
     template <class T> T handle()
     {
@@ -317,6 +318,9 @@ VkResult vkQueuePresentKHR(VkQueue, const VkPresentInfoKHR* pi)
     dev->inPresent = false;
     dev->presents++;
     const VkResult answer = dev->presentAnswers;
+    for (auto n = static_cast<const VkBaseInStructure*>(pi->pNext); n; n = n->pNext)
+        if (n->sType == VK_STRUCTURE_TYPE_PRESENT_ID_KHR)
+            dev->presentIds.push_back(reinterpret_cast<const VkPresentIdKHR*>(n)->pPresentIds[0]);
     for (auto n = static_cast<const VkBaseInStructure*>(pi->pNext); n; n = n->pNext)
         if (n->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT)
         {
@@ -1656,6 +1660,176 @@ void numbersRefused()
 
 #endif
 
+// ---- a set that is late ----
+
+using Shown = std::vector<uint64_t>;
+
+// The present ids of frame `n` with `generated` frames before it, all shown.
+Shown idsOf(uint64_t n, uint32_t generated)
+{
+    Shown ids;
+    for (uint64_t id = 8 * n + 8 - generated; id <= 8 * n + 8; id++)
+        ids.push_back(id);
+    return ids;
+}
+Shown operator+(Shown a, const Shown& b)
+{
+    a.insert(a.end(), b.begin(), b.end());
+    return a;
+}
+Shown shownIds()
+{
+    return dev->read([](Device& d) { return d.presentIds; });
+}
+void ready(Presenter& p, uint64_t n)
+{
+    dev->change([&](Device& d) { d.timeline[p.ready] = n; });
+}
+
+// The card is late with the set in hand: the rendered frame whose hand-over
+// ran out is taken, a third is not. `behind`: the set after the one in hand is
+// ready with it, which is then shown without its generated frames; else every
+// set is shown whole.
+void lateSet(bool behind)
+{
+    Library lib;
+    Presenter p;
+    CHECK(p.present(5) == VK_SUCCESS);
+    CHECK(p.releasedUpTo(1));
+    CHECK(p.present(5, false) == VK_SUCCESS); // in hand, not ready
+    CHECK(p.present(5, false) == VK_SUCCESS); // waits
+    const auto from = Clock::now();
+    CHECK(p.present(5, false, 50000000ull) == VK_SUCCESS); // waits too, once its time ran out
+    CHECK(Clock::now() - from >= 50ms);
+    CHECK(p.present(5, false, 50000000ull) == VK_TIMEOUT);
+    CHECK(shownIds() == idsOf(1, 5)); // nothing of a set that is not ready
+    ready(p, behind ? 3 : 2);
+    CHECK(p.releasedUpTo(2));
+    ready(p, 4);
+    CHECK(p.releasedUpTo(4));
+    CHECK(p.waitStats([](auto& s) { return s.realPresented == 4; }));
+    CHECK(shownIds() == idsOf(1, 5) + idsOf(2, behind ? 0 : 5) + idsOf(3, 5) + idsOf(4, 5));
+    CHECK(p.stats().framesSkipped == 0);
+}
+void lateSetIsShownWhole() { lateSet(false); }
+void lateSetGivesUpItsGeneratedFrames() { lateSet(true); }
+
+// The set in hand has shown some of its generated frames, and has begun
+// another: that one is shown, those after it are not.
+void lateSetShowsWhatItBegan()
+{
+    Library lib;
+    Presenter p;
+    CHECK(p.present(5) == VK_SUCCESS);
+    CHECK(p.releasedUpTo(1));
+    CHECK(p.waitStats([](auto& s) { return s.realPresented == 1; }));
+    dev->change([](Device& d) { d.imagesAfterFirst = false; });
+    CHECK(p.present(5) == VK_SUCCESS);
+    CHECK(dev->waitFor([](Device& d) { return d.presentIds.size() == 7; }));
+    CHECK(p.present(5) == VK_SUCCESS);
+    CHECK(p.present(5, true, 50000000ull) == VK_SUCCESS);
+    dev->change([](Device& d) { d.noImages = false, d.imagesAfterFirst = true; });
+    CHECK(p.releasedUpTo(4));
+    CHECK(p.waitStats([](auto& s) { return s.realPresented == 4; }));
+    const Shown begun{8 * 2 + 3, 8 * 2 + 4, 8 * 2 + 8};
+    CHECK(shownIds() == idsOf(1, 5) + begun + idsOf(3, 5) + idsOf(4, 5));
+    CHECK(p.stats().framesSkipped == 0);
+}
+
+// The slots of sets that gave frames up are used again: many in a row, and
+// every rendered frame is shown.
+void lateSetsInARow()
+{
+    Library lib;
+    Presenter p;
+    uint64_t taken = 0;
+    CHECK(p.present(5) == VK_SUCCESS);
+    for (int i = 0; i < 12; i++)
+    {
+        CHECK(p.releasedUpTo(p.frame));
+        taken = p.frame;
+        CHECK(p.present(5, false) == VK_SUCCESS);
+        CHECK(p.present(3, false) == VK_SUCCESS);
+        CHECK(p.present(5, false, 5000000ull) == VK_SUCCESS);
+        ready(p, taken + 3);
+    }
+    CHECK(p.releasedUpTo(p.frame));
+    CHECK(p.waitStats([&](auto& s) { return s.realPresented == p.frame; }));
+    const Shown ids = shownIds();
+    CHECK(std::is_sorted(ids.begin(), ids.end()) && std::adjacent_find(ids.begin(), ids.end()) == ids.end());
+    CHECK(p.stats().framesSkipped == 0 && p.stats().lastError == VK_SUCCESS);
+}
+
+// Nothing changes where a set has one generated frame or none, for a caller
+// that does not wait, and in time.
+void onlyALateSetOfSeveral()
+{
+    for (uint32_t generated : {0u, 1u})
+    {
+        Library lib;
+        Presenter p;
+        CHECK(p.present(generated, false) == VK_SUCCESS);
+        CHECK(p.present(generated, false) == VK_SUCCESS);
+        CHECK(p.present(generated, false, 50000000ull) == VK_TIMEOUT);
+        ready(p, 2);
+        CHECK(p.waitStats([](auto& s) { return s.realPresented == 2; }));
+        CHECK(shownIds() == idsOf(1, generated) + idsOf(2, generated));
+    }
+    Library lib;
+    Presenter p;
+    CHECK(p.present(5, false) == VK_SUCCESS);
+    CHECK(p.present(5, false) == VK_SUCCESS);
+    CHECK(p.present(5, false, 0) == VK_TIMEOUT);
+    // a set in hand with one generated frame keeps it
+    ready(p, 2);
+    CHECK(p.waitStats([](auto& s) { return s.realPresented == 2; }));
+    CHECK(shownIds() == idsOf(1, 5) + idsOf(2, 5));
+    CHECK(p.present(1, false) == VK_SUCCESS);
+    CHECK(p.present(5, false) == VK_SUCCESS);
+    CHECK(p.present(5, false, 50000000ull) == VK_SUCCESS);
+    ready(p, p.frame);
+    CHECK(p.waitStats([](auto& s) { return s.realPresented == 5; }));
+    CHECK(shownIds() == idsOf(1, 5) + idsOf(2, 5) + idsOf(4, 1) + idsOf(5, 5) + idsOf(6, 5));
+}
+
+// A window that takes no frames takes none of this either.
+void lateSetForAHiddenWindow()
+{
+    Library lib;
+    Presenter p;
+    CHECK(p.present(5) == VK_SUCCESS);
+    CHECK(p.releasedUpTo(1));
+    dev->change([](Device& d) { d.noImages = true; });
+    CHECK(p.present(5) == VK_SUCCESS);
+    for (const auto until = Clock::now() + 3s; Clock::now() < until && !p.window().blocked;)
+        std::this_thread::sleep_for(1ms);
+    CHECK(p.window().blocked);
+    CHECK(p.present(5) == VK_SUCCESS);
+    CHECK(p.present(5) == VK_SUCCESS); // (the set in hand dropped for the one waiting)
+    CHECK(p.present(5, true, 5000000ull) == VK_TIMEOUT);
+    dev->change([](Device& d) { d.noImages = false; });
+    CHECK(p.releasedUpTo(p.frame - 1));
+}
+
+// A pause releases both sets that wait.
+void pauseWithTwoSetsWaiting()
+{
+    Library lib;
+    Presenter p;
+    CHECK(p.present(5, false) == VK_SUCCESS);
+    CHECK(p.present(5, false) == VK_SUCCESS);
+    CHECK(p.present(5, false, 50000000ull) == VK_SUCCESS);
+    auto paused = std::async(std::launch::async, [&] { return slngxPresenterPause(p.p); });
+    CHECK(paused.wait_for(100ms) == std::future_status::timeout); // the set in hand is not ready
+    ready(p, 3);
+    CHECK(paused.get() == VK_SUCCESS);
+    CHECK(p.releasedUpTo(3, 0ms));
+    CHECK(p.stats().realPresented == 1 && p.stats().framesSkipped == 2);
+    slngxPresenterResume(p.p);
+    CHECK(p.present(5) == VK_SUCCESS);
+    CHECK(p.waitStats([](auto& s) { return s.realPresented == 2; }));
+}
+
 struct Test
 {
     const char* name;
@@ -1676,6 +1850,13 @@ const Test kTests[] = {
     {"a creation refused", creationRefused},
     {"the end waits for a sleep under way", endWaitsForASleepUnderWay},
     {"a replaced device's end waits for a sleep", replacedEndWaitsForASleep},
+    {"a late set is shown whole", lateSetIsShownWhole},
+    {"a late set gives up its generated frames", lateSetGivesUpItsGeneratedFrames},
+    {"a late set shows what it began", lateSetShowsWhatItBegan},
+    {"late sets in a row", lateSetsInARow},
+    {"only a late set of several", onlyALateSetOfSeveral},
+    {"a late set for a hidden window", lateSetForAHiddenWindow},
+    {"a pause with two sets waiting", pauseWithTwoSetsWaiting},
 #ifdef SLNGX_PRESENT_HOOK_VERSION
     {"the present hook", hookGoesAroundEachPresent},
     {"present modes", presentModes},

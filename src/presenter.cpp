@@ -165,6 +165,7 @@ struct Frame
     uint64_t readyValue = 0;
     VkSemaphore released = VK_NULL_HANDLE;
     uint64_t releasedValue = 0;
+    Clock::time_point queuedAt{}; // when it was handed over
 };
 
 // A swapchain taken out of use while its presents or a Reflex sleep on it were
@@ -271,9 +272,9 @@ struct SlngxPresenter
     Clock::time_point lastReady{};
     bool haveLastReady = false;
 
-    // the pace (slngxPresenterPace): when the frame waiting was handed
-    // over, when the thread last finished one, and the last it took
-    Clock::time_point queuedAt{}, busyEnd{};
+    // the pace (slngxPresenterPace): when the thread last finished a frame,
+    // and the last it took
+    Clock::time_point busyEnd{};
     bool haveBusyEnd = false, haveTaken = false;
     uint32_t lastTaken = 0;
     // the frame taken last: how long it waited in the queue, and how long
@@ -1622,6 +1623,21 @@ void paceGate(SlngxPresenter* p, double readyWaitMs)
     }
 }
 
+// Whether the set in hand holds up those behind it: two wait (handOver took the
+// second although the first was not taken yet), and the card is done with the first.
+bool holdsUp(SlngxPresenter* p)
+{
+    VkSemaphore ready;
+    uint64_t value, done = 0;
+    {
+        std::lock_guard<std::mutex> l(p->m);
+        if (p->queued.size() < 2)
+            return false;
+        ready = p->queued.front().ready, value = p->queued.front().readyValue;
+    }
+    return vkGetSemaphoreCounterValue(p->dev, ready, &done) == VK_SUCCESS && done >= value;
+}
+
 void process(SlngxPresenter* p, const Frame& f)
 {
     {
@@ -1739,7 +1755,7 @@ void process(SlngxPresenter* p, const Frame& f)
         p->notPrompt = false;
     }
 
-    bool released = false;
+    bool released = false, begun = false;
     // the first at once, each other a step after the one before, counted from
     // `ready`: a late present does not move the ones after it. Each is copied as
     // soon as the one before is presented, not when it is due: a copy can wait
@@ -1747,6 +1763,16 @@ void process(SlngxPresenter* p, const Frame& f)
     // that long), and has the step for it.
     for (uint32_t i = 0; i <= f.count; i++)
     {
+        // its generated frames not begun yet are given up where they hold
+        // up a finished set: the rendered frame comes next, at once
+        const bool late = f.count > 1 && i < f.count && holdsUp(p);
+        if (late)
+        {
+#ifdef SLNGX_PACING_LOG
+            pacingLog("gaveup", realId, f.count - i);
+#endif
+            i = f.count;
+        }
         const bool last = i == f.count;
         const uint32_t h = last ? kReal : i;
         uint32_t index = 0;
@@ -1760,7 +1786,8 @@ void process(SlngxPresenter* p, const Frame& f)
 #ifdef SLNGX_PACING_LOG
             pacingLog("submitted", id, (uint64_t)std::chrono::nanoseconds(Clock::now().time_since_epoch()).count());
 #endif
-            if (i)
+            begun = true;
+            if (i && !late)
                 std::this_thread::sleep_until(ready + std::chrono::nanoseconds((int64_t)(stepNs * i)));
             r = showOne(p, slot, h, index, id, realId);
         }
@@ -1770,7 +1797,7 @@ void process(SlngxPresenter* p, const Frame& f)
             // the window took no image: its queue may be stuck behind the
             // same window, and is not waited for
             if (r == VK_TIMEOUT && !released)
-                dropFrame(p, f, i ? &p->slots[slot] : nullptr);
+                dropFrame(p, f, begun ? &p->slots[slot] : nullptr);
             else
                 skipFrame(p, f, released);
             return;
@@ -1795,10 +1822,10 @@ void run(SlngxPresenter* p)
             // for the pace: the frame's time in the queue, the thread's wait
             // for it (a frame queued before the last one was done: none)
             const auto now = Clock::now();
-            p->takenQueuedMs = std::chrono::duration<double, std::milli>(now - p->queuedAt).count();
+            p->takenQueuedMs = std::chrono::duration<double, std::milli>(now - f.queuedAt).count();
             p->takenIdleKnown = p->haveBusyEnd;
             p->takenIdleMs =
-                p->haveBusyEnd ? std::max(0.0, std::chrono::duration<double, std::milli>(p->queuedAt - p->busyEnd).count()) : 0;
+                p->haveBusyEnd ? std::max(0.0, std::chrono::duration<double, std::milli>(f.queuedAt - p->busyEnd).count()) : 0;
             p->lastTaken = f.frame;
             p->haveTaken = true;
         }
@@ -2414,11 +2441,21 @@ VkResult handOver(SlngxPresenter* p, const Frame& f, uint64_t timeoutNs)
     if (timeoutNs >= (uint64_t)INT64_MAX / 2) // beyond what a signed duration holds: unbounded
         p->cv.wait(l, taken);
     else if (!p->cv.wait_for(l, std::chrono::nanoseconds((int64_t)timeoutNs), taken))
-        return VK_TIMEOUT;
+    {
+        // The set in hand is late. Refused, this rendered frame is lost and its
+        // work on the card done all the same, which makes the next set late
+        // too: with several generated frames in a set, one late set lost every
+        // second rendered frame for seconds. It waits as a second instead, and
+        // the application then waits for its images before it draws another.
+        // Not for a window that takes no frames, where all that waits is
+        // dropped anyway.
+        if (f.count < 2 || !timeoutNs || p->blocked || p->queued.size() > 1)
+            return VK_TIMEOUT;
+    }
     if (VkResult r = refused(); r != VK_SUCCESS)
         return r;
     p->queued.push_back(f);
-    p->queuedAt = Clock::now();
+    p->queued.back().queuedAt = Clock::now();
     // FIFO from the first generated frame on, until the application chooses again
     if (f.count)
         p->wantMode = VK_PRESENT_MODE_FIFO_KHR;
