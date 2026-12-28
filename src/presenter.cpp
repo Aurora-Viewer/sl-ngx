@@ -51,6 +51,11 @@
 #endif
 
 #ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
 #define SL_NGX_EXPORT // exports.def names them: MSVC takes no dllexport the headers' declarations lack
 #else
 #define SL_NGX_EXPORT __attribute__((visibility("default")))
@@ -346,6 +351,52 @@ void pacingLog(const char* what, uint64_t id, uint64_t ns)
         std::fprintf(f, "%s %" PRIu64 " %" PRIu64 "\n", what, id, ns);
 }
 #endif
+
+#ifdef _WIN32
+// Windows wakes a sleeping thread on the ticks of its timer, 15.6 ms apart
+// where nothing asked for finer ones: longer than the step between two
+// presents of a set. A high-resolution timer does not wait for them, and
+// leaves the ticks of the application as they are. Windows 10 has it since
+// version 1803; null before.
+struct SleepTimer
+{
+    HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    ~SleepTimer()
+    {
+        if (handle)
+            CloseHandle(handle);
+    }
+};
+#endif
+
+// The sleeps of the presenter's thread.
+void sleepUntil(Clock::time_point at)
+{
+#ifdef _WIN32
+    static thread_local SleepTimer timer;
+    while (timer.handle)
+    {
+        const auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(at - Clock::now()).count();
+        if (left <= 0)
+            return;
+        LARGE_INTEGER due;
+        due.QuadPart = -(LONGLONG)((left + 99) / 100); // from now on, in 100 ns
+        if (!SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE) ||
+            WaitForSingleObject(timer.handle, INFINITE) != WAIT_OBJECT_0)
+            break;
+    }
+#endif
+    std::this_thread::sleep_until(at);
+}
+
+void sleepFor(std::chrono::microseconds time)
+{
+#ifdef _WIN32
+    sleepUntil(Clock::now() + time);
+#else
+    std::this_thread::sleep_for(time);
+#endif
+}
 
 std::mutex gp;                       // guards gCreating, gEnded, gFreeDoors, and what is written to a Door's `in`
 std::condition_variable gpCv;
@@ -1150,7 +1201,7 @@ VkResult acquire(SlngxPresenter* p, VkSemaphore semaphore, uint32_t& index)
         r = VK_TIMEOUT;
         if (!waitOn(p))
             break;
-        std::this_thread::sleep_for(std::chrono::microseconds(200));
+        sleepFor(std::chrono::microseconds(200));
     }
     waitEnd(p);
     return r;
@@ -1185,7 +1236,7 @@ bool gateShown(SlngxPresenter* p)
         }
     }
     // (a gate that answers without waiting must not make the thread spin)
-    std::this_thread::sleep_until(from + kGateStep);
+    sleepUntil(from + kGateStep);
     return false;
 }
 
@@ -1823,7 +1874,7 @@ void process(SlngxPresenter* p, const Frame& f)
 #endif
             begun = true;
             if (i && !late)
-                std::this_thread::sleep_until(ready + std::chrono::nanoseconds((int64_t)(stepNs * i)));
+                sleepUntil(ready + std::chrono::nanoseconds((int64_t)(stepNs * i)));
             r = showOne(p, slot, h, index, id, realId);
         }
         if (r != VK_SUCCESS)
