@@ -43,11 +43,9 @@ make unit DLSS_SDK=/path/to/DLSS   # the library against stand-ins for Vulkan an
 
 CMake works too (`cmake -B build -DDLSS_SDK=/path/to/DLSS && cmake --build build`).
 It also has a Windows (MSVC) recipe that builds `sl_ngx.dll` against the
-SDK's `nvsdk_ngx_d.lib`. With it `tests/layout`, and `tests/smoke` on an RTX
-4080, pass there, both built with `cl` by hand. `tests/unit` passes too, but
-for two tests of the pace that fail now and then: their own sleeps keep to
-the ticks of Windows' timer. The presenter in a window has not been tried
-there.
+SDK's `nvsdk_ngx_d.lib`. `tests/layout`, `tests/unit`, and `tests/smoke` on an
+RTX 4080 pass there, built with `cl` by hand. The presenter in a window has
+not been tried there.
 
 Put `libsl_ngx.so` in a folder together with the SDK's
 `lib/Linux_x86_64/rel/libnvidia-ngx-dlss.so.*`. NGX loads the models from

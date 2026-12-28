@@ -43,6 +43,14 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+#endif
+
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 
@@ -51,6 +59,47 @@ namespace
 
 int gFailed = 0;
 const char* gTest = "";
+
+// The sleeps of the tests, which stand for an application's frames. On Windows
+// they do not keep to the ticks of its timer, 15.6 ms apart: a frame every
+// 20 ms would come after 15 or 31. The ticks themselves stay as they are, so
+// that the presenter's own sleeps are tested with them.
+void sleepUntil(Clock::time_point at)
+{
+#ifdef _WIN32
+    struct Timer
+    {
+        HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        ~Timer()
+        {
+            if (handle)
+                CloseHandle(handle);
+        }
+    };
+    static thread_local Timer timer;
+    while (timer.handle)
+    {
+        const auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(at - Clock::now()).count();
+        if (left <= 0)
+            return;
+        LARGE_INTEGER due;
+        due.QuadPart = -(LONGLONG)((left + 99) / 100); // from now on, in 100 ns
+        if (!SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE) ||
+            WaitForSingleObject(timer.handle, INFINITE) != WAIT_OBJECT_0)
+            break;
+    }
+#endif
+    std::this_thread::sleep_until(at);
+}
+
+void sleepFor(Clock::duration time)
+{
+#ifdef _WIN32
+    sleepUntil(Clock::now() + time);
+#else
+    std::this_thread::sleep_for(time);
+#endif
+}
 
 #define CHECK(what)                                                                                                    \
     do                                                                                                                 \
@@ -795,7 +844,7 @@ struct Presenter
     }
     bool waitStats(const std::function<bool(const SlngxPresenterStats&)>& f, Clock::duration most = 3s)
     {
-        for (const auto until = Clock::now() + most; Clock::now() < until; std::this_thread::sleep_for(1ms))
+        for (const auto until = Clock::now() + most; Clock::now() < until; sleepFor(1ms))
             if (f(stats()))
                 return true;
         return false;
@@ -980,7 +1029,7 @@ void droppedFrameKeepsItsSlot()
     CHECK(p.waitStats([](auto& s) { return s.realPresented == 5; }));
     const uint32_t copies = dev->read([](Device& d) { return d.acquires; });
     CHECK(p.present(1) == VK_SUCCESS); // slot 0 again: waits, the queue stuck
-    std::this_thread::sleep_for(200ms);
+    sleepFor(200ms);
     CHECK(dev->read([](Device& d) { return d.acquires; }) == copies);
     dev->change([](Device& d) { d.queueStuck = false; });
     CHECK(p.waitStats([](auto& s) { return s.realPresented == 6; }));
@@ -1084,7 +1133,7 @@ void markerHoldsUpNoOtherCall()
         mark(sl::PCLMarker::eSimulationStart, t);
         marked = true;
     });
-    std::this_thread::sleep_for(50ms); // (it waits now)
+    sleepFor(50ms); // (it waits now)
     CHECK(!marked);
     auto unblock = [] { dev->change([](Device& d) { d.presentBlocks = false; }); };
     CHECK(returnsWithin(100ms, [&] { CHECK(p->window().waitingFor == SLNGX_WINDOW_WAIT_PRESENT); }, unblock));
@@ -1205,7 +1254,7 @@ struct Hook
             s->begun++;
             s->inside = true;
             while (s->hold)
-                std::this_thread::sleep_for(1ms);
+                sleepFor(1ms);
         };
         h.end = [](void* u, VkResult r) {
             auto s = static_cast<Hook*>(u);
@@ -1243,7 +1292,7 @@ void hookGoesAroundEachPresent()
     h.hold = true;
     CHECK(p.present(0) == VK_SUCCESS);
     while (!h.inside)
-        std::this_thread::sleep_for(1ms);
+        sleepFor(1ms);
     auto letGo = [&] { h.hold = false; };
     CHECK(returnsWithin(100ms, [&] { mark(sl::PCLMarker::eSimulationStart, t); }, letGo));
     CHECK(returnsWithin(100ms, [&] { p.window(); }, letGo));
@@ -1254,7 +1303,7 @@ void hookGoesAroundEachPresent()
         CHECK(slngxPresenterSetPresentHook(p.p, nullptr) == VK_SUCCESS);
         away = true;
     });
-    std::this_thread::sleep_for(50ms);
+    sleepFor(50ms);
     CHECK(!away);
     letGo();
     taker.join();
@@ -1268,7 +1317,7 @@ void hookGoesAroundEachPresent()
     CHECK(p.present(0) == VK_SUCCESS);
     CHECK(p.releasedUpTo(p.frame));
     for (int i = 0; i < 1000 && h.ended < 14; i++)
-        std::this_thread::sleep_for(1ms);
+        sleepFor(1ms);
     dev->change([](Device& d) { d.presentAnswers = VK_SUCCESS; });
     CHECK(slngxPresenterPause(p.p) == VK_SUCCESS); // (`last` is the presenter's thread's)
     CHECK(h.ended == 14 && h.begun == 14 && h.last == VK_ERROR_OUT_OF_DATE_KHR);
@@ -1724,7 +1773,7 @@ void lateSetShowsItsRenderedFrameAtOnce()
     for (int i = 0; i < 3; i++) // 120 ms a frame: the rendered one comes 83 ms after the first
     {
         CHECK(p.present(5) == VK_SUCCESS);
-        std::this_thread::sleep_for(120ms);
+        sleepFor(120ms);
     }
     CHECK(p.waitStats([](auto& s) { return s.realPresented == 3; }));
     CHECK(p.present(5, false) == VK_SUCCESS);
@@ -1741,7 +1790,7 @@ void lateSetsTimeInTheQueue()
     Presenter p;
     CHECK(p.present(5, false) == VK_SUCCESS);
     CHECK(p.present(5, false) == VK_SUCCESS);
-    std::this_thread::sleep_for(100ms);
+    sleepFor(100ms);
     CHECK(p.present(5, false, 5000000ull) == VK_SUCCESS);
     ready(p, 3);
     CHECK(p.waitStats([](auto& s) { return s.realPresented == 3; }));
@@ -1839,7 +1888,7 @@ void lateSetForAHiddenWindow()
     dev->change([](Device& d) { d.noImages = true; });
     CHECK(p.present(5) == VK_SUCCESS);
     for (const auto until = Clock::now() + 3s; Clock::now() < until && !p.window().blocked;)
-        std::this_thread::sleep_for(1ms);
+        sleepFor(1ms);
     CHECK(p.window().blocked);
     CHECK(p.present(5) == VK_SUCCESS);
     CHECK(p.present(5) == VK_SUCCESS); // (the set in hand dropped for the one waiting)
@@ -1908,7 +1957,7 @@ double averageAfter(Presenter& p, int n, Clock::duration each)
     const auto from = due;
     for (int i = 0; i < n; i++)
     {
-        std::this_thread::sleep_until(due += each);
+        sleepUntil(due += each);
         CHECK(p.present(5) == VK_SUCCESS);
     }
     CHECK(p.releasedUpTo(p.frame));
@@ -1940,7 +1989,7 @@ void averageAfterALateFrame()
     const float before = p.stats().intervalMs;
     for (int i = 0; i < 3; i++)
     {
-        std::this_thread::sleep_for(180ms);
+        sleepFor(180ms);
         CHECK(p.present(5) == VK_SUCCESS);
         CHECK(p.releasedUpTo(p.frame));
     }
@@ -1949,7 +1998,7 @@ void averageAfterALateFrame()
     const auto late = [&](std::vector<Clock::duration> each) {
         for (const auto t : each)
         {
-            std::this_thread::sleep_for(t);
+            sleepFor(t);
             CHECK(p.present(5) == VK_SUCCESS);
             CHECK(p.releasedUpTo(p.frame));
         }
@@ -1965,7 +2014,7 @@ void averageAfterALateFrame()
     CHECK(p.stats().intervalMs < before * 1.5);
     // (with one generated frame a tenth of it counts)
     CHECK(p.waitStats([&](auto& s) { return s.realPresented == p.frame; }));
-    std::this_thread::sleep_for(180ms);
+    sleepFor(180ms);
     CHECK(p.present(1) == VK_SUCCESS);
     CHECK(p.releasedUpTo(p.frame));
     CHECK(p.stats().intervalMs > before * 1.5);
@@ -1993,7 +2042,7 @@ void averageWithFramesRefused()
             CHECK(p.present(5, false, 0) == VK_TIMEOUT);
             p.frame--;
             CHECK(p.present(5, false, 0) == VK_TIMEOUT);
-            std::this_thread::sleep_until(due += taken || !i ? 40ms : 80ms);
+            sleepUntil(due += taken || !i ? 40ms : 80ms);
             dev->change([&](Device& d) { d.timeline[p.ready] = last; });
             CHECK(p.releasedUpTo(last));
             if (taken)
