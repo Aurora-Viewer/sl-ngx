@@ -398,7 +398,7 @@ void print(const char* when, const SlngxPresenterStats& s)
         s.lastError);
 }
 
-SlngxPresenter* makePresenter(const Gpu& g, VkSurfaceKHR surface, uint32_t bits)
+VkResult createPresenter(const Gpu& g, VkSurfaceKHR surface, uint32_t bits, SlngxPresenter** p)
 {
     SlngxPresenterDesc d{SLNGX_PRESENTER_VERSION};
     d.surface = surface;
@@ -409,8 +409,13 @@ SlngxPresenter* makePresenter(const Gpu& g, VkSurfaceKHR surface, uint32_t bits)
     d.height = H;
     d.format = VK_FORMAT_B8G8R8A8_UNORM;
     d.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    return slngxPresenterCreate(&d, p);
+}
+
+SlngxPresenter* makePresenter(const Gpu& g, VkSurfaceKHR surface, uint32_t bits)
+{
     SlngxPresenter* p = nullptr;
-    VK(slngxPresenterCreate(&d, &p));
+    VK(createPresenter(g, surface, bits, &p));
     return p;
 }
 
@@ -1016,10 +1021,13 @@ void desktopWindow(const Gpu& g, VkSurfaceKHR surface, Run& run, HWND win)
     slngxPresenterDestroy(p);
     ShowWindow(win, SW_MINIMIZE);
     SDL_PumpEvents();
-    p = makePresenter(g, surface, g.presenterBits);
-    go(5, "made while minimised");
+    p = nullptr;
+    const VkResult made = createPresenter(g, surface, g.presenterBits, &p);
+    check(made == VK_NOT_READY && !p, "window: none is made while minimised, VK_NOT_READY");
     ShowWindow(win, SW_RESTORE);
-    check(go(60, "then shown") >= 50 && client(), "window: a presenter made while minimised presents once it is back");
+    SDL_PumpEvents();
+    p = makePresenter(g, surface, g.presenterBits);
+    check(go(60, "made once it is back") >= 50 && client(), "window: one made once it is back presents");
     slngxPresenterDestroy(p);
 }
 #endif
