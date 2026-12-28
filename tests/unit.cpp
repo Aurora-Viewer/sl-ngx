@@ -157,7 +157,7 @@ struct Device
     }
 
     // what was done
-    uint32_t submits = 0, acquires = 0, presents = 0, queueWaits = 0, markers = 0, swapchainsDestroyed = 0;
+    uint32_t submits = 0, acquires = 0, presents = 0, queueWaits = 0, markers = 0, toldOutOfBand = 0, swapchainsDestroyed = 0;
     bool inPresent = false, waiterHeld = false;
     VkSwapchainKHR presentedTo = VK_NULL_HANDLE;
     std::vector<std::string> events; // "begin", "present", "end"
@@ -510,7 +510,11 @@ static void setMarker(VkDevice, VkSwapchainKHR, const VkSetLatencyMarkerInfoNV* 
         dev->markers++;
 }
 static void getTimings(VkDevice, VkSwapchainKHR, VkGetLatencyMarkerInfoNV* i) { i->timingCount = 0; }
-static void notifyOob(VkQueue, const VkOutOfBandQueueTypeInfoNV*) {}
+static void notifyOob(VkQueue, const VkOutOfBandQueueTypeInfoNV*)
+{
+    std::lock_guard<std::mutex> l(dev->m);
+    dev->toldOutOfBand++;
+}
 
 PFN_vkVoidFunction vkGetDeviceProcAddr(VkDevice, const char* name)
 {
@@ -1205,6 +1209,20 @@ void creationRefused()
     Presenter p;
     CHECK(p.present(1) == VK_SUCCESS);
     CHECK(p.waitStats([](auto& s) { return s.realPresented == 1; }));
+}
+
+// The driver is told once that a queue presents out of band, whatever number
+// of presenters are made on it, and again on another device.
+void toldOutOfBandOnce()
+{
+    Library lib;
+    for (int i = 0; i < 3; i++)
+        Presenter p;
+    CHECK(dev->read([](Device& d) { return d.toldOutOfBand; }) == 1);
+    CHECK(setDevice(1));
+    for (int i = 0; i < 2; i++)
+        Presenter p;
+    CHECK(dev->read([](Device& d) { return d.toldOutOfBand; }) == 2);
 }
 
 // Neither the end of a presenter nor of one left on a replaced device frees
@@ -2072,6 +2090,7 @@ const Test kTests[] = {
     {"a marker that waits holds up no other call", markerHoldsUpNoOtherCall},
     {"the end waits for calls under way", endWaitsForTheMarker},
     {"a creation refused", creationRefused},
+    {"a queue told once that it presents out of band", toldOutOfBandOnce},
     {"the end waits for a sleep under way", endWaitsForASleepUnderWay},
     {"a replaced device's end waits for a sleep", replacedEndWaitsForASleep},
     {"a late set is shown whole", lateSetIsShownWhole},

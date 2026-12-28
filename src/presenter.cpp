@@ -398,13 +398,17 @@ void sleepFor(std::chrono::microseconds time)
 #endif
 }
 
-std::mutex gp;                       // guards gCreating, gEnded, gFreeDoors, and what is written to a Door's `in`
+std::mutex gp;                       // guards gCreating, gEnded, gOutOfBand, gFreeDoors, and what is written to a Door's `in`
 std::condition_variable gpCv;
 bool gCreating = false;
 // Presenters ended under the application (slShutdown, a new device): kept
 // until slngxPresenterDestroy, so that their address is not reused while
 // the application still holds the handle.
 std::set<SlngxPresenter*> gEnded;
+// The device's queues the driver was told present out of band. Told again of
+// one, NVIDIA's Windows driver (621.47) no longer holds the FIFO presents of a
+// new swapchain on it to the display (tests/present, `window`).
+std::set<VkQueue> gOutOfBand;
 
 // The way into the running presenter for the application's calls, without a
 // lock: a call counts itself in `calls`, then looks who is `in`; the end takes
@@ -2234,6 +2238,7 @@ void endPresenter()
     SlngxPresenter* p;
     {
         std::lock_guard<std::mutex> l(gp);
+        gOutOfBand.clear();
         p = running();
         if (!p)
             return;
@@ -2249,6 +2254,7 @@ void abandonPresenter()
     SlngxPresenter* p;
     {
         std::lock_guard<std::mutex> l(gp);
+        gOutOfBand.clear();
         p = running();
         if (!p)
             return;
@@ -2474,7 +2480,13 @@ SL_NGX_EXPORT VkResult slngxPresenterCreate(const SlngxPresenterDesc* desc, Slng
         return r;
     }
 #if SLNGX_HAVE_LL2
+    bool tell = false;
     if (p->lowLatency && p->notifyOob)
+    {
+        std::lock_guard<std::mutex> l(gp);
+        tell = gOutOfBand.insert(p->queue).second;
+    }
+    if (tell)
     {
         VkOutOfBandQueueTypeInfoNV oob{VK_STRUCTURE_TYPE_OUT_OF_BAND_QUEUE_TYPE_INFO_NV};
         oob.queueType = VK_OUT_OF_BAND_QUEUE_TYPE_PRESENT_NV;

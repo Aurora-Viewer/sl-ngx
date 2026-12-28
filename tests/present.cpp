@@ -1028,6 +1028,18 @@ void desktopWindow(const Gpu& g, VkSurfaceKHR surface, Run& run, HWND win)
     SDL_PumpEvents();
     p = makePresenter(g, surface, g.presenterBits);
     check(go(60, "made once it is back") >= 50 && client(), "window: one made once it is back presents");
+    // two presents a frame, each for one refresh of the screen: not the first
+    // presenter on this window and queue
+    DEVMODEA screen{};
+    screen.dmSize = sizeof(screen);
+    if (EnumDisplaySettingsA(nullptr, ENUM_CURRENT_SETTINGS, &screen) && screen.dmDisplayFrequency > 1)
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        go(60, "and then");
+        const double ms = msSince(t0) / 60, held = 2000.0 / screen.dmDisplayFrequency;
+        std::printf("  %.2f ms a frame, two refreshes are %.2f\n", ms, held);
+        check(ms > held * 0.8, "window: a later presenter is held to the screen's rate");
+    }
     slngxPresenterDestroy(p);
 }
 #endif
