@@ -1038,6 +1038,13 @@ bool block(SlngxPresenter* p)
     return true;
 }
 
+// Under m: whether the window takes no frames, as slngxPresenterGetWindow says.
+// A present or a queue that blocks cannot say so itself until it is done.
+bool takesNoFrames(const SlngxPresenter* p)
+{
+    return p->blocked || (p->waitingFor && Clock::now() - p->waitFrom >= kBlockedAfter);
+}
+
 void sayBlocked(uint32_t wait)
 {
     PLOG_INFO("sl-ngx presenter: the window takes no frames (waiting for %s)", waitName(wait));
@@ -2437,6 +2444,7 @@ VkResult handOver(SlngxPresenter* p, const Frame& f, uint64_t timeoutNs)
     if (VkResult r = refused(); r != VK_SUCCESS)
         return r;
     // one frame waits while one is presented: more would only add latency
+    // (but for a late set, below)
     auto taken = [&] { return p->queued.empty() || p->paused || p->lost || p->failed != VK_SUCCESS; };
     if (timeoutNs >= (uint64_t)INT64_MAX / 2) // beyond what a signed duration holds: unbounded
         p->cv.wait(l, taken);
@@ -2448,8 +2456,9 @@ VkResult handOver(SlngxPresenter* p, const Frame& f, uint64_t timeoutNs)
         // second rendered frame for seconds. It waits as a second instead, and
         // the application then waits for its images before it draws another.
         // Not for a window that takes no frames, where all that waits is
-        // dropped anyway.
-        if (f.count < 2 || !timeoutNs || p->blocked || p->queued.size() > 1)
+        // dropped anyway, nor behind a rendered frame alone, whose present
+        // mode this one would change (below).
+        if (f.count < 2 || !timeoutNs || p->queued.size() > 1 || !p->queued.front().count || takesNoFrames(p))
             return VK_TIMEOUT;
     }
     if (VkResult r = refused(); r != VK_SUCCESS)
@@ -2597,8 +2606,7 @@ SL_NGX_EXPORT VkResult slngxPresenterGetWindow(SlngxPresenter* p, SlngxPresenter
     // never swapLock: a present that blocks holds it
     std::lock_guard<std::mutex> l(p->m);
     const auto waited = p->waitingFor ? Clock::now() - p->waitFrom : Clock::duration::zero();
-    // (a present or a queue that blocks cannot say so itself until it is done)
-    out->blocked = p->blocked || waited >= kBlockedAfter ? 1 : 0;
+    out->blocked = takesNoFrames(p) ? 1 : 0;
     out->waitingFor = p->waitingFor;
     out->waitMs = std::chrono::duration<float, std::milli>(waited).count();
     out->blocks = p->blocks;

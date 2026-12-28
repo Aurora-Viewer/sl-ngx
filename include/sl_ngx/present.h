@@ -74,7 +74,8 @@ typedef struct SlngxPresentImage
 
 // One rendered frame. Both images must stay untouched by the application
 // from the moment `ready` is signalled until `released` is: they are read
-// on the presenter's queue in between. Keep at least three sets in a ring.
+// on the presenter's queue in between. Keep at least three sets in a ring, and
+// wait for a set's `released` before it is drawn into again.
 typedef struct SlngxPresentFrame
 {
     uint32_t version;           // SLNGX_PRESENTER_VERSION
@@ -399,12 +400,15 @@ typedef struct SlngxPresentFrames
 
 // As slngxPresent, and mixed with it at will. With two or more generated
 // frames, one still not taken up after `timeoutNs` (not 0) is taken all the
-// same, unless two wait already or the window takes no frames
-// (slngxPresenterGetWindow). While two wait and the first of them is `ready`,
-// the frame in hand gives up its generated frames it has not begun, where it
-// has two or more, and its rendered frame comes next. So up to three frames'
-// images may be the presenter's at once; `released` says when each is the
-// caller's again, as ever.
+// same, unless two wait already, a rendered frame alone waits, or the window
+// takes no frames (slngxPresenterGetWindow). While two wait and the first of
+// them is `ready`, the frame in hand gives up its generated frames it has not
+// begun, where it has two or more, and its rendered frame comes next. So the
+// images of one frame more may be the presenter's than with slngxPresent;
+// `released` alone says when a frame's are the caller's again. Give a
+// `timeoutNs` no shorter than a frame with its generated ones is shown for:
+// with less, frames that are not late run out of it too, and most give up
+// generated ones.
 VkResult slngxPresentMulti(SlngxPresenter* presenter, const SlngxPresentFrames* frames, uint64_t timeoutNs);
 
 typedef VkResult (*PFN_slngxPresenterCreate)(const SlngxPresenterDesc*, SlngxPresenter**);

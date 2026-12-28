@@ -1714,6 +1714,42 @@ void lateSet(bool behind)
 void lateSetIsShownWhole() { lateSet(false); }
 void lateSetGivesUpItsGeneratedFrames() { lateSet(true); }
 
+// The rendered frame of a set that gave its generated ones up is shown at once,
+// not at the end of the time they had.
+void lateSetShowsItsRenderedFrameAtOnce()
+{
+    Library lib;
+    Presenter p;
+    for (int i = 0; i < 3; i++) // 120 ms a frame: the rendered one comes 83 ms after the first
+    {
+        CHECK(p.present(5) == VK_SUCCESS);
+        std::this_thread::sleep_for(120ms);
+    }
+    CHECK(p.waitStats([](auto& s) { return s.realPresented == 3; }));
+    CHECK(p.present(5, false) == VK_SUCCESS);
+    CHECK(p.present(5, false) == VK_SUCCESS);
+    CHECK(p.present(5, false, 5000000ull) == VK_SUCCESS);
+    ready(p, 5);
+    CHECK(p.waitStats([](auto& s) { return s.realPresented == 4; }, 50ms));
+}
+
+// Each waiting set counts its own time in the queue.
+void lateSetsTimeInTheQueue()
+{
+    Library lib;
+    Presenter p;
+    CHECK(p.present(5, false) == VK_SUCCESS);
+    CHECK(p.present(5, false) == VK_SUCCESS);
+    std::this_thread::sleep_for(100ms);
+    CHECK(p.present(5, false, 5000000ull) == VK_SUCCESS);
+    ready(p, 3);
+    CHECK(p.waitStats([](auto& s) { return s.realPresented == 3; }));
+    SlngxPresenterPaceStats pace{};
+    pace.version = SLNGX_PACE_VERSION;
+    CHECK(slngxPresenterGetPace(p.p, &pace) == VK_SUCCESS);
+    CHECK(pace.queuedMs > 1 && pace.queuedMs < 100);
+}
+
 // The set in hand has shown some of its generated frames, and has begun
 // another: that one is shown, those after it are not.
 void lateSetShowsWhatItBegan()
@@ -1811,6 +1847,37 @@ void lateSetForAHiddenWindow()
     CHECK(p.releasedUpTo(p.frame - 1));
 }
 
+// Nor does one whose present does not return, which only the time says.
+void lateSetBehindABlockedPresent()
+{
+    Library lib;
+    Presenter p;
+    dev->change([](Device& d) { d.presentBlocks = true; });
+    CHECK(p.present(5) == VK_SUCCESS);
+    CHECK(dev->waitFor([](Device& d) { return d.inPresent; }));
+    CHECK(p.present(5) == VK_SUCCESS);
+    CHECK(p.present(5, true, 400000000ull) == VK_TIMEOUT);
+    dev->change([](Device& d) { d.presentBlocks = false; });
+    CHECK(p.releasedUpTo(2));
+}
+
+#ifdef SLNGX_PRESENT_HOOK_VERSION
+// A rendered frame alone that waits keeps the present mode asked for.
+void lateSetBehindARenderedFrameAlone()
+{
+    Library lib;
+    Presenter p;
+    VkPresentModeKHR used{};
+    CHECK(slngxPresenterSetPresentMode(p.p, VK_PRESENT_MODE_MAILBOX_KHR, &used) == VK_SUCCESS);
+    CHECK(p.present(0, false) == VK_SUCCESS);
+    CHECK(p.present(0, false) == VK_SUCCESS);
+    CHECK(p.present(5, false, 50000000ull) == VK_TIMEOUT);
+    ready(p, 2);
+    CHECK(p.waitStats([](auto& s) { return s.realPresented == 2; }));
+    CHECK(dev->read([](Device& d) { return d.swapchains[d.presentedTo]; }) == VK_PRESENT_MODE_MAILBOX_KHR);
+}
+#endif
+
 // A pause releases both sets that wait.
 void pauseWithTwoSetsWaiting()
 {
@@ -1852,13 +1919,17 @@ const Test kTests[] = {
     {"a replaced device's end waits for a sleep", replacedEndWaitsForASleep},
     {"a late set is shown whole", lateSetIsShownWhole},
     {"a late set gives up its generated frames", lateSetGivesUpItsGeneratedFrames},
+    {"a late set shows its rendered frame at once", lateSetShowsItsRenderedFrameAtOnce},
+    {"late sets' time in the queue", lateSetsTimeInTheQueue},
     {"a late set shows what it began", lateSetShowsWhatItBegan},
     {"late sets in a row", lateSetsInARow},
     {"only a late set of several", onlyALateSetOfSeveral},
     {"a late set for a hidden window", lateSetForAHiddenWindow},
+    {"a late set behind a blocked present", lateSetBehindABlockedPresent},
     {"a pause with two sets waiting", pauseWithTwoSetsWaiting},
 #ifdef SLNGX_PRESENT_HOOK_VERSION
     {"the present hook", hookGoesAroundEachPresent},
+    {"a late set behind a rendered frame alone", lateSetBehindARenderedFrameAlone},
     {"present modes", presentModes},
     {"a mode asked for meanwhile", modeAskedForMeanwhile},
     {"a mode asked for behind a generated frame", modeAskedForBehindAGeneratedFrame},

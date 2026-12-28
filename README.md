@@ -191,7 +191,9 @@ Differences from Streamline:
   graphics queue) it copies the generated frame into its swapchain and
   presents it, then the rendered one half a frame later, in FIFO. Several
   generated frames are handed over with `slngxPresentMulti` and shown evenly
-  spaced over the frame, the rendered one last. The
+  spaced over the frame, the rendered one last. Where one of these is late,
+  the next waits behind the one that waits already, and generated frames are
+  left out rather than a rendered one. The
   requirements name the device extensions it uses where the device has
   them; the application enables each with its feature
   (`presentId`, `presentId2`, `presentWait2`, `presentTiming`,
