@@ -104,6 +104,9 @@ constexpr uint32_t kWaits = 6; // SlngxWindowWait's values
 // between two of them the wait can be given up.
 constexpr auto kGateStep = std::chrono::milliseconds(1);
 constexpr uint32_t kTimingQueue = 64;
+// The most one time between two rendered frames counts for in their average,
+// of the average before it, where a frame has several generated ones.
+constexpr double kLateFrame = 1.5;
 using Clock = std::chrono::steady_clock;
 
 // Present ids. Reflex's markers name a rendered frame before it is handed
@@ -165,6 +168,7 @@ struct Frame
     uint64_t readyValue = 0;
     VkSemaphore released = VK_NULL_HANDLE;
     uint64_t releasedValue = 0;
+    uint32_t refusedBefore = 0; // the frames refused since the one taken before it
     Clock::time_point queuedAt{}; // when it was handed over
 };
 
@@ -271,6 +275,9 @@ struct SlngxPresenter
     double intervalAvgNs = 0, copyAvgMs = 0;
     Clock::time_point lastReady{};
     bool haveLastReady = false;
+    // the frames not taken since the last one that was, each counted once
+    // however often it is handed over, and the last of them
+    uint32_t refusedFrames = 0, lastRefused = 0;
 
     // the pace (slngxPresenterPace): when the thread last finished a frame,
     // and the last it took
@@ -1687,8 +1694,17 @@ void process(SlngxPresenter* p, const Frame& f)
         if (p->haveLastReady)
         {
             double iv = std::chrono::duration<double, std::nano>(ready - p->lastReady).count();
-            // a pause or a hitch is not the frame rate
-            if (iv < 250e6)
+            // the card did the work of the frames refused in between too
+            if (f.count > 1)
+                iv /= 1 + f.refusedBefore;
+            // a pause or a hitch is not the frame rate. Nor is one late frame
+            // before a set of several, whose presents the average spreads: it
+            // counts as half as long again at most, and a frame rate that
+            // stays lower is reached all the same
+            const bool rate = iv < 250e6;
+            if (f.count > 1 && p->intervalAvgNs > 0)
+                iv = std::min(iv, p->intervalAvgNs * kLateFrame);
+            if (rate)
                 p->intervalAvgNs = p->intervalAvgNs ? p->intervalAvgNs * 0.9 + iv * 0.1 : iv;
         }
         p->lastReady = ready;
@@ -2432,6 +2448,12 @@ VkResult handOver(SlngxPresenter* p, const Frame& f, uint64_t timeoutNs)
     if (!live(p))
         return VK_ERROR_DEVICE_LOST;
     std::unique_lock<std::mutex> l(p->m);
+    auto notTaken = [&] {
+        if (!p->refusedFrames || p->lastRefused != f.frame)
+            p->refusedFrames++;
+        p->lastRefused = f.frame;
+        return VK_TIMEOUT;
+    };
     auto refused = [&]() -> VkResult {
         if (p->lost)
             return VK_ERROR_DEVICE_LOST;
@@ -2459,11 +2481,15 @@ VkResult handOver(SlngxPresenter* p, const Frame& f, uint64_t timeoutNs)
         // dropped anyway, nor behind a rendered frame alone, whose present
         // mode this one would change (below).
         if (f.count < 2 || !timeoutNs || p->queued.size() > 1 || !p->queued.front().count || takesNoFrames(p))
-            return VK_TIMEOUT;
+            return notTaken();
     }
     if (VkResult r = refused(); r != VK_SUCCESS)
         return r;
     p->queued.push_back(f);
+    if (p->refusedFrames && p->lastRefused == f.frame) // handed over again
+        p->refusedFrames--;
+    p->queued.back().refusedBefore = p->refusedFrames;
+    p->refusedFrames = 0;
     p->queued.back().queuedAt = Clock::now();
     // FIFO from the first generated frame on, until the application chooses again
     if (f.count)

@@ -1897,6 +1897,79 @@ void pauseWithTwoSetsWaiting()
     CHECK(p.waitStats([](auto& s) { return s.realPresented == 2; }));
 }
 
+// ---- the time between two rendered frames ----
+
+// `n` sets of five, one every `each`: the average the presenter then has, over
+// the time they took, a frame.
+double averageAfter(Presenter& p, int n, Clock::duration each)
+{
+    auto due = Clock::now();
+    const auto from = due;
+    for (int i = 0; i < n; i++)
+    {
+        std::this_thread::sleep_until(due += each);
+        CHECK(p.present(5) == VK_SUCCESS);
+    }
+    CHECK(p.releasedUpTo(p.frame));
+    return p.stats().intervalMs / (std::chrono::duration<double, std::milli>(Clock::now() - from).count() / n);
+}
+
+// A frame rate that stays lower is followed: frames half as long again within
+// 22 of them, three times as long within 30.
+void averageFollowsALowerRate()
+{
+    Library lib;
+    Presenter p;
+    averageAfter(p, 20, 16ms);
+    CHECK(averageAfter(p, 22, 24ms) > 0.9);
+    CHECK(averageAfter(p, 30, 72ms) > 0.85);
+}
+
+// One late frame is not followed: the set after it is spread as before.
+void averageAfterALateFrame()
+{
+    Library lib;
+    Presenter p;
+    averageAfter(p, 20, 20ms);
+    const float before = p.stats().intervalMs;
+    std::this_thread::sleep_for(180ms);
+    CHECK(p.present(5) == VK_SUCCESS);
+    CHECK(p.releasedUpTo(p.frame));
+    CHECK(p.stats().intervalMs < before * 1.08);
+    // (with one generated frame a tenth of it counts)
+    CHECK(p.waitStats([&](auto& s) { return s.realPresented == p.frame; }));
+    std::this_thread::sleep_for(180ms);
+    CHECK(p.present(1) == VK_SUCCESS);
+    CHECK(p.releasedUpTo(p.frame));
+    CHECK(p.stats().intervalMs > before * 1.5);
+}
+
+// The frames refused between two sets count: the card did their work too.
+void averageWithFramesRefused()
+{
+    Library lib;
+    Presenter p;
+    averageAfter(p, 12, 40ms);
+    CHECK(p.waitStats([&](auto& s) { return s.realPresented == p.frame; }));
+    CHECK(p.present(5, false) == VK_SUCCESS); // in hand
+    auto due = Clock::now();
+    uint64_t last = p.frame;
+    for (int i = 0; i < 12; i++)
+    {
+        CHECK(p.present(5, false) == VK_SUCCESS); // waits
+        const uint64_t next = p.frame;
+        CHECK(p.present(5, false, 0) == VK_TIMEOUT);
+        p.frame--;
+        CHECK(p.present(5, false, 0) == VK_TIMEOUT); // the same once more: counted once
+        std::this_thread::sleep_until(due += 80ms);
+        dev->change([&](Device& d) { d.timeline[p.ready] = last; });
+        CHECK(p.releasedUpTo(last));
+        last = next;
+    }
+    CHECK(p.stats().intervalMs > 32 && p.stats().intervalMs < 50);
+    dev->change([&](Device& d) { d.timeline[p.ready] = last; });
+}
+
 struct Test
 {
     const char* name;
@@ -1927,6 +2000,9 @@ const Test kTests[] = {
     {"a late set for a hidden window", lateSetForAHiddenWindow},
     {"a late set behind a blocked present", lateSetBehindABlockedPresent},
     {"a pause with two sets waiting", pauseWithTwoSetsWaiting},
+    {"a lower frame rate is followed", averageFollowsALowerRate},
+    {"the average after a late frame", averageAfterALateFrame},
+    {"the average with frames refused", averageWithFramesRefused},
 #ifdef SLNGX_PRESENT_HOOK_VERSION
     {"the present hook", hookGoesAroundEachPresent},
     {"a late set behind a rendered frame alone", lateSetBehindARenderedFrameAlone},
