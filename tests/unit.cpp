@@ -733,6 +733,7 @@ struct Presenter
     SlngxPresenter* p = nullptr;
     VkSemaphore ready{}, released{};
     uint64_t frame = 0;
+    bool oneNumber = false; // every frame has the same number
 
     explicit Presenter(uint32_t bits = SLNGX_DEVICE_LOW_LATENCY2 | SLNGX_DEVICE_SWAPCHAIN_MAINTENANCE1)
     {
@@ -764,7 +765,7 @@ struct Presenter
         std::vector<SlngxPresentImage> images(generated, image);
         SlngxPresentFrames f{};
         f.version = SLNGX_MULTI_VERSION;
-        f.frame = (uint32_t)n;
+        f.frame = oneNumber ? 1 : (uint32_t)n;
         f.generatedCount = generated;
         f.generated = images.data();
         f.real = image;
@@ -1915,27 +1916,35 @@ double averageAfter(Presenter& p, int n, Clock::duration each)
 }
 
 // A frame rate that stays lower is followed: frames half as long again within
-// 22 of them, three times as long within 30.
+// 22 of them, longer ones within 26, after a start with no time between two too.
 void averageFollowsALowerRate()
 {
     Library lib;
     Presenter p;
     averageAfter(p, 20, 16ms);
     CHECK(averageAfter(p, 22, 24ms) > 0.9);
-    CHECK(averageAfter(p, 30, 72ms) > 0.85);
+    CHECK(averageAfter(p, 26, 72ms) > 0.9);
+    p.end();
+    Presenter q;
+    CHECK(q.present(5) == VK_SUCCESS);
+    CHECK(q.present(5) == VK_SUCCESS);
+    CHECK(averageAfter(q, 30, 40ms) > 0.85);
 }
 
-// One late frame is not followed: the set after it is spread as before.
+// Three late frames in a row are not: the sets after them are spread as before.
 void averageAfterALateFrame()
 {
     Library lib;
     Presenter p;
     averageAfter(p, 20, 20ms);
     const float before = p.stats().intervalMs;
-    std::this_thread::sleep_for(180ms);
-    CHECK(p.present(5) == VK_SUCCESS);
-    CHECK(p.releasedUpTo(p.frame));
-    CHECK(p.stats().intervalMs < before * 1.08);
+    for (int i = 0; i < 3; i++)
+    {
+        std::this_thread::sleep_for(180ms);
+        CHECK(p.present(5) == VK_SUCCESS);
+        CHECK(p.releasedUpTo(p.frame));
+    }
+    CHECK(p.stats().intervalMs < before * 1.2);
     // (with one generated frame a tenth of it counts)
     CHECK(p.waitStats([&](auto& s) { return s.realPresented == p.frame; }));
     std::this_thread::sleep_for(180ms);
@@ -1944,30 +1953,38 @@ void averageAfterALateFrame()
     CHECK(p.stats().intervalMs > before * 1.5);
 }
 
-// The frames refused between two sets count: the card did their work too.
+// The frames refused between two sets count: the card did their work too. Each
+// does once, however often it is handed over and whatever its number; one that
+// is taken in the end is none.
 void averageWithFramesRefused()
 {
-    Library lib;
-    Presenter p;
-    averageAfter(p, 12, 40ms);
-    CHECK(p.waitStats([&](auto& s) { return s.realPresented == p.frame; }));
-    CHECK(p.present(5, false) == VK_SUCCESS); // in hand
-    auto due = Clock::now();
-    uint64_t last = p.frame;
-    for (int i = 0; i < 12; i++)
+    for (const bool taken : {false, true})
     {
+        Library lib;
+        Presenter p;
+        p.oneNumber = !taken;
+        averageAfter(p, 12, 40ms);
+        CHECK(p.waitStats([&](auto& s) { return s.realPresented == p.frame; }));
+        CHECK(p.present(5, false) == VK_SUCCESS); // in hand
         CHECK(p.present(5, false) == VK_SUCCESS); // waits
-        const uint64_t next = p.frame;
-        CHECK(p.present(5, false, 0) == VK_TIMEOUT);
-        p.frame--;
-        CHECK(p.present(5, false, 0) == VK_TIMEOUT); // the same once more: counted once
-        std::this_thread::sleep_until(due += 80ms);
-        dev->change([&](Device& d) { d.timeline[p.ready] = last; });
-        CHECK(p.releasedUpTo(last));
-        last = next;
+        auto due = Clock::now();
+        for (int i = 0; i < 24; i++)
+        {
+            // the one in hand, `next` waits, and one more is refused twice
+            const uint64_t next = p.frame, last = next - (i && !taken ? 2 : 1);
+            CHECK(p.present(5, false, 0) == VK_TIMEOUT);
+            p.frame--;
+            CHECK(p.present(5, false, 0) == VK_TIMEOUT);
+            std::this_thread::sleep_until(due += taken || !i ? 40ms : 80ms);
+            dev->change([&](Device& d) { d.timeline[p.ready] = last; });
+            CHECK(p.releasedUpTo(last));
+            if (taken)
+                p.frame--;
+            CHECK(p.present(5, false) == VK_SUCCESS);
+        }
+        CHECK(p.stats().intervalMs > 36 && p.stats().intervalMs < 50);
+        dev->change([&](Device& d) { d.timeline[p.ready] = p.frame; });
     }
-    CHECK(p.stats().intervalMs > 32 && p.stats().intervalMs < 50);
-    dev->change([&](Device& d) { d.timeline[p.ready] = last; });
 }
 
 struct Test
