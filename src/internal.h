@@ -10,9 +10,12 @@
 #include "sl/sl_reflex.h"
 
 // Whether the window's images are Windows' (WINDOWS=1 with `make unit` builds
-// the unit tests so elsewhere), where the driver can lose its pace for good
-// after a swapchain made from another (its oldSwapchain), one whose presents
-// are over too: the old one is ended first (makeSwapchain in presenter.cpp).
+// the unit tests so elsewhere), where the driver
+// - gives an image before it is free, its semaphore to come: the presenter
+//   waits for the copy before (acquire in presenter.cpp), or they pile up;
+// - can lose its pace for good after a swapchain made from another (its
+//   oldSwapchain), one whose presents are over too: the old one is ended
+//   first (makeSwapchain).
 #ifndef SLNGX_WINDOWS_PRESENTS
 #ifdef _WIN32
 #define SLNGX_WINDOWS_PRESENTS 1

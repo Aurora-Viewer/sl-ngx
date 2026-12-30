@@ -1204,6 +1204,35 @@ void sizeChangesWhileTheOldSwapchainEnds()
     CHECK(p.stats().lastError == VK_SUCCESS);
     dev->change([](Device& d) { d.holdPresentFences = false; });
 }
+
+// A copy waits for the one before, so that the frames wait in the queue and
+// not on the GPU; no longer than for an image of the window's, and no frame is lost.
+void copiesWaitForTheOneBefore()
+{
+    Library lib;
+    Presenter p;
+    const auto copies = [] { return dev->read([](Device& d) { return d.acquires; }); };
+    CHECK(p.present(1) == VK_SUCCESS);
+    CHECK(p.waitStats([](auto& s) { return s.realPresented == 1; }));
+    dev->change([](Device& d) { d.queueStuck = true; });
+    CHECK(p.present(1) == VK_SUCCESS);
+    sleepFor(100ms);
+    CHECK(copies() == 3);
+    CHECK(p.window().waitingFor == SLNGX_WINDOW_WAIT_IMAGE);
+    dev->change([](Device& d) { d.queueStuck = false; });
+    CHECK(p.waitStats([](auto& s) { return s.realPresented == 2; }));
+    CHECK(!p.window().blocked);
+    // a copy that does not end: the frame goes on, after one such wait for
+    // all of its copies
+    dev->change([](Device& d) { d.queueStuck = true; });
+    CHECK(p.present(5) == VK_SUCCESS);
+    CHECK(p.waitStats([](auto& s) { return s.realPresented == 3; }, 1800ms));
+    CHECK(p.window().blocked);
+    CHECK(p.window().imageTimeouts == 0);
+    dev->change([](Device& d) { d.queueStuck = false; });
+    CHECK(p.releasedUpTo(3));
+    CHECK(p.stats().framesSkipped == 0);
+}
 #endif
 
 // While a present blocks, a marker waits for it (Vulkan allows one user of a
@@ -1537,6 +1566,7 @@ void modeAskedForMeanwhile()
     frame(0), frame(0);
     CHECK(p.stats().swapchainsMade == made);
 }
+
 #endif
 
 #ifdef SLNGX_NUMBER_VERSION
@@ -1809,6 +1839,7 @@ void numbersRefused()
     slShutdown();
     CHECK(ngx.objects.empty());
 }
+
 #endif
 
 // ---- a set that is late ----
@@ -2173,6 +2204,7 @@ const Test kTests[] = {
 #if SLNGX_WINDOWS_PRESENTS
     {"an old swapchain ended first", oldSwapchainIsEndedFirst},
     {"the size changes while an old swapchain ends", sizeChangesWhileTheOldSwapchainEnds},
+    {"a copy waits for the one before", copiesWaitForTheOneBefore},
 #endif
     {"a marker that waits holds up no other call", markerHoldsUpNoOtherCall},
     {"the end waits for calls under way", endWaitsForTheMarker},

@@ -258,6 +258,9 @@ struct SlngxPresenter
     bool slotLate = false; // the next slot's last copy ran past kReadyTimeoutNs: said once
 
     VkSemaphore sleepSem = VK_NULL_HANDLE;
+    VkSemaphore copySem = VK_NULL_HANDLE; // on Windows: counts the copies done (acquire)
+    uint64_t copies = 0;                  // those submitted
+    bool copyLate = false;                // this frame waited for one in vain
     uint64_t sleepValue = 0; // the last value a Reflex sleep was given (under swapLock)
 
     Door* door = nullptr; // where the application's calls count themselves (Use), once it runs
@@ -1167,8 +1170,9 @@ void waitEnd(SlngxPresenter* p)
 // lost device; for a newer frame past kBlockedAfter, past kPrompt of a window
 // already blocked; for a pause or the end past kPrompt, at once of a window
 // already blocked; and at kReadyTimeoutNs, so that a frame handed over is
-// released in bounded time with none after it.
-bool waitOn(SlngxPresenter* p)
+// released in bounded time with none after it. `drops`: the frame is given up
+// with the wait.
+bool waitOn(SlngxPresenter* p, bool drops = true)
 {
     std::unique_lock<std::mutex> l(p->m);
     if (p->lost)
@@ -1178,7 +1182,7 @@ bool waitOn(SlngxPresenter* p)
     const uint32_t wait = p->waitingFor;
     const bool known = p->blocked; // (before this wait says so)
     const bool say = waited >= kBlockedAfter && block(p), late = waited >= std::chrono::nanoseconds(kReadyTimeoutNs);
-    if (late)
+    if (late && drops)
         p->windowTimeouts[wait]++;
     const bool on = !late && !(leave && (known || waited >= kPrompt)) &&
         (p->queued.empty() || waited < (known ? kPrompt : kBlockedAfter));
@@ -1222,6 +1226,25 @@ VkResult acquire(SlngxPresenter* p, VkSemaphore semaphore, uint32_t& index)
 {
     waitStart(p, SLNGX_WINDOW_WAIT_IMAGE);
     VkResult r;
+#if SLNGX_WINDOWS_PRESENTS
+    // An image is given before it is free here, and its copy waits for that on
+    // the GPU. So the copy before is waited for, or the copies pile up behind
+    // the window: the application then waits for its images and not in the
+    // hand-over, and what it shows is older. Where that wait is given up, the
+    // frame goes on all the same, and waits for no other copy.
+    VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+    wi.semaphoreCount = 1;
+    wi.pSemaphores = &p->copySem;
+    wi.pValues = &p->copies;
+    r = VK_SUCCESS;
+    while (!p->copyLate && (r = vkWaitSemaphores(p->dev, &wi, 1000000ull)) == VK_TIMEOUT)
+        p->copyLate = !waitOn(p, false);
+    if (r != VK_SUCCESS && r != VK_TIMEOUT)
+    {
+        waitEnd(p);
+        return r;
+    }
+#endif
     for (;;)
     {
         {
@@ -1445,9 +1468,14 @@ VkResult copyOne(SlngxPresenter* p, uint32_t slot, uint32_t h, const SlngxPresen
         return r;
     }
 
-    VkSemaphore signals[2] = {p->copied[index], last ? last->released : VK_NULL_HANDLE};
-    uint64_t signalValues[2] = {0, last ? last->releasedValue : 0};
-    const uint32_t nSignals = last && last->released ? 2 : 1;
+    VkSemaphore signals[3] = {p->copied[index]};
+    uint64_t signalValues[3] = {0};
+    uint32_t nSignals = 1;
+    if (last && last->released)
+        signals[nSignals] = last->released, signalValues[nSignals++] = last->releasedValue;
+#if SLNGX_WINDOWS_PRESENTS
+    signals[nSignals] = p->copySem, signalValues[nSignals++] = p->copies + 1;
+#endif
     VkTimelineSemaphoreSubmitInfo ts{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
     ts.signalSemaphoreValueCount = nSignals;
     ts.pSignalSemaphoreValues = signalValues;
@@ -1470,6 +1498,7 @@ VkResult copyOne(SlngxPresenter* p, uint32_t slot, uint32_t h, const SlngxPresen
         fail(p, r);
         return r;
     }
+    p->copies++;
     if (last)
         releaseSubmitted = true;
     s.timed[h] = p->queries != VK_NULL_HANDLE;
@@ -1872,6 +1901,7 @@ void process(SlngxPresenter* p, const Frame& f)
         std::lock_guard<std::mutex> l(p->m);
         p->notPrompt = false;
     }
+    p->copyLate = false;
 
     bool released = false, begun = false;
     // the first at once, each other a step after the one before, counted from
@@ -2070,6 +2100,9 @@ void teardown(SlngxPresenter* p)
         vkDestroyCommandPool(p->dev, p->pool, nullptr);
     if (p->sleepSem && sleepOver)
         vkDestroySemaphore(p->dev, p->sleepSem, nullptr);
+    if (p->copySem)
+        vkDestroySemaphore(p->dev, p->copySem, nullptr);
+    p->copySem = VK_NULL_HANDLE;
     p->queries = VK_NULL_HANDLE;
     p->pool = VK_NULL_HANDLE;
     p->sleepSem = VK_NULL_HANDLE;
@@ -2486,6 +2519,10 @@ SL_NGX_EXPORT VkResult slngxPresenterCreate(const SlngxPresenterDesc* desc, Slng
     tsi.pNext = &tci;
     if (r == VK_SUCCESS)
         r = vkCreateSemaphore(p->dev, &tsi, nullptr, &p->sleepSem);
+#if SLNGX_WINDOWS_PRESENTS
+    if (r == VK_SUCCESS)
+        r = vkCreateSemaphore(p->dev, &tsi, nullptr, &p->copySem);
+#endif
     // GPU time of the copies, where the queue family keeps timestamps
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(p->pd, &props);
