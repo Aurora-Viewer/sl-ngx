@@ -10,7 +10,8 @@
 //   tests/present hidden
 //   tests/present late
 //   tests/present choices
-//   tests/present window    (Windows)
+//   tests/present window          (Windows)
+//   tests/present drag [rounds] [plain]   (Windows; plain: no extension but VK_NV_low_latency2)
 // Runs: Reflex off; a window that takes no frames, then takes them again
 // (the acquire answers VK_NOT_READY from this test's own
 // vkAcquireNextImageKHR; "blocked" runs only this); a window whose presents
@@ -1042,6 +1043,34 @@ void desktopWindow(const Gpu& g, VkSurfaceKHR surface, Run& run, HWND win)
     }
     slngxPresenterDestroy(p);
 }
+
+// Dragged to another size again and again, a swapchain for each: a driver that
+// is given the old one may show a frame or two a second from then on, until
+// the application presents nothing for seconds.
+void drags(const Gpu& g, VkSurfaceKHR surface, Run& run, HWND win, int rounds, uint32_t bits)
+{
+    SlngxPresenter* p = makePresenter(g, surface, bits);
+    double slowest = 0;
+    int done = 0;
+    const auto start = std::chrono::steady_clock::now();
+    while (done < rounds && slowest < 100)
+    {
+        for (int i = 0; i < 40; i++)
+        {
+            SDL_SetWindowSize(win, W + 8 * i, H + 4 * i);
+            run.frame(p, true);
+        }
+        const auto t = std::chrono::steady_clock::now();
+        for (int i = 0; i < 6; i++)
+            run.frame(p, true);
+        slowest = std::max(slowest, msSince(t) / 6);
+        done++;
+    }
+    std::printf("  %d drags in %.0f s, %u swapchains, %.1f ms a frame after the slowest\n", done, msSince(start) / 1000,
+        stats(p).swapchainsMade, slowest);
+    check(slowest < 100, "drags: the frame rate is back after each");
+    slngxPresenterDestroy(p);
+}
 #endif
 
 } // namespace
@@ -1107,7 +1136,8 @@ int main(int argc, char** argv)
     const bool lateMode = argc > 1 && !std::strcmp(argv[1], "late");
     const bool choicesMode = argc > 1 && !std::strcmp(argv[1], "choices");
     const bool windowMode = argc > 1 && !std::strcmp(argv[1], "window"); // Windows only
-    const bool part = blockedMode || hiddenMode || lateMode || choicesMode || windowMode;
+    const bool dragMode = argc > 1 && !std::strcmp(argv[1], "drag");       // the same; "drag 200": so many rounds
+    const bool part = blockedMode || hiddenMode || lateMode || choicesMode || windowMode || dragMode;
     const int frames = argc > 1 && !swapMode && !part ? std::atoi(argv[1]) : 240;
 #ifdef _WIN32
     if (takeImport("vkAcquireNextImageKHR", (void*)vkAcquireNextImageKHR) +
@@ -1116,6 +1146,12 @@ int main(int argc, char** argv)
             takeImport("vkWaitForFences", (void*)vkWaitForFences) +
             takeImport("vkQueueWaitIdle", (void*)vkQueueWaitIdle) != 5)
         return 1;
+#else
+    if (windowMode || dragMode)
+    {
+        std::fprintf(stderr, "%s: on Windows only\n", argv[1]);
+        return 2;
+    }
 #endif
     if (!SDL_Init(SDL_INIT_VIDEO))
     {
@@ -1430,6 +1466,15 @@ int main(int argc, char** argv)
     if (!part || windowMode)
     {
         desktopWindow(g, surface, run, win);
+        SDL_SetWindowSize(win, W, H);
+        SDL_PumpEvents();
+    }
+    if (!part || dragMode)
+    {
+        const bool plain = dragMode && !std::strcmp(argv[argc - 1], "plain");
+        const int rounds = dragMode && argc > 2 ? std::atoi(argv[2]) : 0;
+        drags(g, surface, run, win, rounds > 0 ? rounds : 25,
+            plain ? g.presenterBits & SLNGX_DEVICE_LOW_LATENCY2 : g.presenterBits);
         SDL_SetWindowSize(win, W, H);
         SDL_PumpEvents();
     }

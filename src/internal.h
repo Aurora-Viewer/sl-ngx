@@ -9,6 +9,18 @@
 #include "sl/sl.h"
 #include "sl/sl_reflex.h"
 
+// Whether the window's images are Windows' (WINDOWS=1 with `make unit` builds
+// the unit tests so elsewhere), where the driver can lose its pace for good
+// after a swapchain made from another (its oldSwapchain), one whose presents
+// are over too: the old one is ended first (makeSwapchain in presenter.cpp).
+#ifndef SLNGX_WINDOWS_PRESENTS
+#ifdef _WIN32
+#define SLNGX_WINDOWS_PRESENTS 1
+#else
+#define SLNGX_WINDOWS_PRESENTS 0
+#endif
+#endif
+
 namespace slngx
 {
 

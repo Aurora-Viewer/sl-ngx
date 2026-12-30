@@ -188,6 +188,7 @@ struct LeftSwapchain
     std::vector<VkSemaphore> semaphores; // its presents'
     uint64_t sleepValue = 0;
     bool pending[kSlots][kPresents]{};   // the places whose last present was one of its
+    bool handedOver = false;             // on Windows: it was the oldSwapchain of another
 };
 
 // Reflex's options, kept for every swapchain the presenter makes.
@@ -631,9 +632,8 @@ void destroyLeft(SlngxPresenter* p)
     all.erase(std::remove_if(all.begin(), all.end(), over), all.end());
 }
 
-// Destroys a swapchain taken out of p->swapchain (a retired one: it was the
-// oldSwapchain of the one made after it), once the presentation engine is
-// done with its presents and a Reflex sleep the application issued on it
+// Destroys a swapchain taken out of p->swapchain, once the presentation engine
+// is done with its presents and a Reflex sleep the application issued on it
 // is over. Where either is not known to be over, it is kept until it is
 // (destroyLeft) or the presenter ends.
 void retire(SlngxPresenter* p, VkSwapchainKHR sc, std::vector<VkSemaphore>& sems, uint64_t sleepValue)
@@ -665,7 +665,7 @@ void retire(SlngxPresenter* p, VkSwapchainKHR sc, std::vector<VkSemaphore>& sems
 }
 
 // Leaves no swapchain: after a failed remake, whose oldSwapchain Vulkan
-// retired all the same.
+// retired all the same, and on Windows before one is made.
 void dropSwapchain(SlngxPresenter* p)
 {
     VkSwapchainKHR old;
@@ -743,17 +743,33 @@ VkResult makeSwapchain(SlngxPresenter* p)
         p->remake = false;
     }
     VkSurfaceCapabilitiesKHR caps{};
-    VkResult r = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(p->pd, p->desc.surface, &caps);
+    VkExtent2D extent{};
+    auto measure = [&] {
+        VkResult r = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(p->pd, p->desc.surface, &caps);
+        if (r != VK_SUCCESS)
+            return r;
+        extent = caps.currentExtent;
+        if (extent.width == 0xffffffffu)
+        {
+            extent.width = std::clamp(wantW, caps.minImageExtent.width, caps.maxImageExtent.width);
+            extent.height = std::clamp(wantH, caps.minImageExtent.height, caps.maxImageExtent.height);
+        }
+        // minimised: no swapchain until it has a size
+        return extent.width == 0 || extent.height == 0 ? VK_NOT_READY : VK_SUCCESS;
+    };
+    VkResult r = measure();
+#if SLNGX_WINDOWS_PRESENTS
+    // the old swapchain is ended first (its presents waited for, where the
+    // device has present fences), not handed over. The window may have
+    // another size by then
+    if (r == VK_SUCCESS && p->swapchain)
+    {
+        dropSwapchain(p);
+        r = measure();
+    }
+#endif
     if (r != VK_SUCCESS)
         return r;
-    VkExtent2D extent = caps.currentExtent;
-    if (extent.width == 0xffffffffu)
-    {
-        extent.width = std::clamp(wantW, caps.minImageExtent.width, caps.maxImageExtent.width);
-        extent.height = std::clamp(wantH, caps.minImageExtent.height, caps.maxImageExtent.height);
-    }
-    if (extent.width == 0 || extent.height == 0)
-        return VK_NOT_READY; // minimised: no swapchain until it has a size
     uint32_t count = std::max(p->desc.minImageCount ? p->desc.minImageCount : 3u, caps.minImageCount);
     if (caps.maxImageCount)
         count = std::min(count, caps.maxImageCount);
@@ -831,12 +847,24 @@ VkResult makeSwapchain(SlngxPresenter* p)
     }
     ci.clipped = VK_TRUE;
     VkSwapchainKHR sc = VK_NULL_HANDLE;
+#if SLNGX_WINDOWS_PRESENTS
+    // one that was still in use then (retire) is handed over after all: a
+    // window has one swapchain that is not retired
+    for (auto& old : p->leftSwapchains)
+        if (!old.handedOver)
+        {
+            ci.oldSwapchain = old.swapchain;
+            old.handedOver = true;
+        }
+    r = vkCreateSwapchainKHR(p->dev, &ci, nullptr, &sc);
+#else
     {
         // the old swapchain is taken for itself (oldSwapchain is externally synchronised)
         std::lock_guard<std::mutex> l(p->swapLock);
         ci.oldSwapchain = p->swapchain;
         r = vkCreateSwapchainKHR(p->dev, &ci, nullptr, &sc);
     }
+#endif
     if (r != VK_SUCCESS)
     {
         dropSwapchain(p);
