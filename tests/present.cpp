@@ -1834,8 +1834,15 @@ int main(int argc, char** argv)
         // a pause drops a frame the presenter has not taken up yet
         waitValue(g, run.released, run.n);
         VK(slngxPresenterPause(p));
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        // (the driver's report can take over a second on Windows)
+        const auto from = std::chrono::steady_clock::now();
         auto sc = stats(p);
+        while (sc.generatedShown + sc.realShown == 0 && msSince(from) < 2000)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            sc = stats(p);
+        }
+        std::printf("  the first shown count after %.0f ms\n", msSince(from));
         print("one frame, then stats", sc);
         check(sc.generatedShown + sc.realShown > 0, "present timing: the shown counts come in without a next frame");
         slngxPresenterResume(p);

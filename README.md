@@ -46,10 +46,8 @@ CMake works too (`cmake -B build -DDLSS_SDK=/path/to/DLSS && cmake --build build
 It also has a Windows (MSVC) recipe that builds `sl_ngx.dll` against the
 SDK's `nvsdk_ngx_d.lib`. `tests/layout` and `tests/unit` pass there, and
 `tests/smoke` and `tests/present` on an RTX 4080 (one generated frame) with a
-60 Hz screen; one check of `tests/present`, the shown counts with no frame
-after them, often fails, as the driver reports them later than it waits. No
-application has presented through it there yet. `-DSLNGX_TESTS=ON` builds
-the tests but for `smoke`.
+60 Hz screen. No application has presented through it there yet.
+`-DSLNGX_TESTS=ON` builds the tests but for `smoke`.
 
 Put `libsl_ngx.so` in a folder together with the SDK's
 `lib/Linux_x86_64/rel/libnvidia-ngx-dlss.so.*`. NGX loads the models from
