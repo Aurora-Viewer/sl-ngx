@@ -9,13 +9,16 @@
 //   tests/present blocked
 //   tests/present hidden
 //   tests/present late
+//   tests/present choices
 // Runs: Reflex off; a window that takes no frames, then takes them again
 // (the acquire answers VK_NOT_READY from this test's own
 // vkAcquireNextImageKHR; "blocked" runs only this); a window whose presents
 // are not shown, by a gate of this test's ("hidden" runs only this); a Reflex sleep the
 // driver does not end, a copy still on the GPU after 1 s (this test's own
 // vkWaitSemaphores and vkWaitForFences) and a frame never ready ("late" runs
-// only these); the viewer's configuration (VK_NV_low_latency2 alone,
+// only these); the application's hook around each present, with a thread
+// that allocates memory under the hook's lock, and the present modes
+// ("choices" runs only these); the viewer's configuration (VK_NV_low_latency2 alone,
 // images held in TRANSFER_SRC_OPTIMAL, real frames first, a frame number
 // that repeats); a Reflex frame limit; the error codes of create and of
 // frames that break the contract; generated and real frames; real
@@ -53,6 +56,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -840,6 +844,116 @@ void lateCopy(const Gpu& g, VkSurfaceKHR surface, Run& run)
     vkDestroySemaphore(g.dev, never, nullptr);
 }
 
+// The application's own lock around each present (Hook) and around what must
+// not run beside one.
+struct Hook
+{
+    std::mutex lock;
+    int begun = 0, ended = 0, failed = 0;
+    std::chrono::steady_clock::time_point from{};
+    double presentMs = 0, longestMs = 0;
+
+    static void begin(void* user)
+    {
+        auto* h = (Hook*)user;
+        h->lock.lock();
+        h->begun++;
+        h->from = std::chrono::steady_clock::now();
+    }
+    static void end(void* user, VkResult r)
+    {
+        auto* h = (Hook*)user;
+        const double ms = msSince(h->from);
+        h->presentMs += ms, h->longestMs = std::max(h->longestMs, ms);
+        h->ended++, h->failed += r < VK_SUCCESS;
+        h->lock.unlock();
+    }
+};
+
+// The hook around each present, and the present modes of a presenter that
+// makes no frames.
+void choices(const Gpu& g, VkSurfaceKHR surface, Run& run)
+{
+    SlngxPresenter* p = makePresenter(g, surface, g.presenterBits);
+    const auto settle = [&] {
+        waitValue(g, run.released, run.n);
+        VK(slngxPresenterPause(p));
+        slngxPresenterResume(p);
+    };
+    Hook h;
+    const SlngxPresentHook hook{SLNGX_PRESENT_HOOK_VERSION, &h, Hook::begin, Hook::end};
+    VK(slngxPresenterSetPresentHook(p, &hook));
+    int calls = presentCalls;
+    {
+        std::atomic<bool> stop{false};
+        int made = 0;
+        double waitedMs = 0;
+        std::thread memory([&] {
+            VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            ai.allocationSize = 16u << 20;
+            while (!stop)
+            {
+                VkDeviceMemory m;
+                const auto t = std::chrono::steady_clock::now();
+                {
+                    std::lock_guard<std::mutex> l(h.lock);
+                    waitedMs = std::max(waitedMs, msSince(t));
+                    VK(vkAllocateMemory(g.dev, &ai, nullptr, &m));
+                    vkFreeMemory(g.dev, m, nullptr);
+                }
+                made++;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        });
+        for (int i = 0; i < 120; i++)
+            run.frame(p, true);
+        settle();
+        stop = true;
+        memory.join();
+        std::printf("  hook: %d presents, %.3f ms each, the longest %.1f ms; %d allocations beside them, which waited %.1f ms at most\n",
+            h.begun, h.presentMs / std::max(h.begun, 1), h.longestMs, made, waitedMs);
+        check(h.begun == presentCalls - calls && h.ended == h.begun && h.begun > 200 && !h.failed,
+            "hook: begun and ended around every present");
+    }
+    VK(slngxPresenterSetPresentHook(p, nullptr));
+    const int before = h.begun;
+    run.frame(p, true);
+    settle();
+    check(h.begun == before, "hook: taken away, it is not called");
+
+    uint32_t n = 0;
+    vkGetPhysicalDeviceSurfacePresentModesKHR(g.pd, surface, &n, nullptr);
+    std::vector<VkPresentModeKHR> offered(n);
+    vkGetPhysicalDeviceSurfacePresentModesKHR(g.pd, surface, &n, offered.data());
+    for (VkPresentModeKHR wanted : {VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR,
+             VK_PRESENT_MODE_FIFO_RELAXED_KHR, VK_PRESENT_MODE_FIFO_KHR})
+    {
+        const bool has = std::find(offered.begin(), offered.end(), wanted) != offered.end();
+        VkPresentModeKHR used, now;
+        VK(slngxPresenterSetPresentMode(p, wanted, &used));
+        run.frame(p, false);
+        settle();
+        const auto a = stats(p);
+        const auto t = std::chrono::steady_clock::now();
+        for (int i = 0; i < 300; i++)
+            run.frame(p, false);
+        settle();
+        const double ms = msSince(t);
+        const auto b = stats(p);
+        VK(slngxPresenterGetPresentMode(p, &now));
+        std::printf("  present mode %d (offered: %d): %d, 300 frames in %.0f ms (%.0f a second), %llu presented, %llu skipped, %llu reported shown\n",
+            wanted, has, used, ms, 300e3 / ms, (unsigned long long)(b.realPresented - a.realPresented),
+            (unsigned long long)(b.framesSkipped - a.framesSkipped), (unsigned long long)(b.realShown - a.realShown));
+        check(used == (has ? wanted : VK_PRESENT_MODE_FIFO_KHR) && now == used && b.lastError == VK_SUCCESS,
+            "modes: the one asked for where the window has it, FIFO where not");
+        run.frame(p, true);
+        settle();
+        VK(slngxPresenterGetPresentMode(p, &now));
+        check(now == VK_PRESENT_MODE_FIFO_KHR && stats(p).lastError == VK_SUCCESS, "modes: FIFO once a frame is generated");
+    }
+    slngxPresenterDestroy(p);
+}
+
 } // namespace
 
 // The library's calls come here first (the executable's symbols do), and go
@@ -901,7 +1015,9 @@ int main(int argc, char** argv)
     const bool blockedMode = argc > 1 && !std::strcmp(argv[1], "blocked");
     const bool hiddenMode = argc > 1 && !std::strcmp(argv[1], "hidden");
     const bool lateMode = argc > 1 && !std::strcmp(argv[1], "late");
-    const int frames = argc > 1 && !swapMode && !blockedMode && !hiddenMode && !lateMode ? std::atoi(argv[1]) : 240;
+    const bool choicesMode = argc > 1 && !std::strcmp(argv[1], "choices");
+    const bool part = blockedMode || hiddenMode || lateMode || choicesMode;
+    const int frames = argc > 1 && !swapMode && !part ? std::atoi(argv[1]) : 240;
     if (!SDL_Init(SDL_INIT_VIDEO))
     {
         std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
@@ -1200,16 +1316,18 @@ int main(int argc, char** argv)
     o.mode = sl::ReflexMode::eLowLatency;
     SL(api.setOptions(o));
 
-    if (!lateMode && !hiddenMode)
+    if (!part || blockedMode)
         blockedWindow(g, surface, run);
-    if (!lateMode && !blockedMode)
+    if (!part || hiddenMode)
         hiddenWindow(g, surface, run);
-    if (!blockedMode && !hiddenMode)
+    if (!part || lateMode)
     {
         lateSleep(g, surface, run);
         lateCopy(g, surface, run);
     }
-    if (blockedMode || hiddenMode || lateMode)
+    if (!part || choicesMode)
+        choices(g, surface, run);
+    if (part)
     {
         std::printf("%d failure(s), %d validation error(s)\n", failures, (int)validationErrors);
         SL(slShutdown());

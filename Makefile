@@ -20,8 +20,21 @@ check: libsl_ngx.so
 	tests/check-no-ngx-definitions.sh
 	$(CXX) -std=c++17 -Wno-deprecated-declarations -Iinclude tests/layout.cpp -o tests/layout && tests/layout | diff -u tests/layout.expected -
 
+# the library's sources against stand-ins for Vulkan and NGX: no card, no
+# driver and no Vulkan loader. SANITIZE=thread (or address) checks them so.
+comma = ,
+UNIT = tests/unit$(if $(SANITIZE),-$(subst $(comma),-,$(SANITIZE)))
+unit: $(UNIT)
+	$(UNIT)
+
+$(UNIT): tests/unit.cpp $(SOURCES) src/internal.h $(wildcard include/sl/*.h include/sl_ngx/*.h)
+	$(CXX) -O1 -g -std=c++17 -Wall -Wno-deprecated-declarations $(if $(SANITIZE),-fsanitize=$(SANITIZE)) -pthread \
+		-Iinclude -I$(DLSS_SDK)/include tests/unit.cpp $(SOURCES) -ldl -o $@
+
+.PHONY: unit
+
 clean:
-	rm -f libsl_ngx.so tests/layout tests/smoke tests/present
+	rm -f libsl_ngx.so tests/layout tests/smoke tests/present tests/unit tests/unit-*
 
 .PHONY: all check clean
 

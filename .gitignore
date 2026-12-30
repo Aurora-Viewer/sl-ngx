@@ -3,3 +3,5 @@
 tests/layout
 tests/smoke
 tests/present
+tests/unit
+tests/unit-*

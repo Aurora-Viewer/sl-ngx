@@ -19,6 +19,7 @@
 #include "sl/sl_reflex.h"
 
 #include "internal.h"
+#include "sl_ngx/number.h"
 #include "sl_ngx/present.h"
 
 #include <nvsdk_ngx_vk.h>
@@ -28,6 +29,7 @@
 #include <nvsdk_ngx_helpers_dlssg_vk.h>
 
 #ifdef _WIN32
+#define NOMINMAX
 #include <windows.h>
 #else
 #include <dlfcn.h>
@@ -46,7 +48,7 @@
 #include <vector>
 
 #ifdef _WIN32
-#define SL_NGX_EXPORT __declspec(dllexport)
+#define SL_NGX_EXPORT // exports.def names them: MSVC takes no dllexport the headers' declarations lack
 #else
 #define SL_NGX_EXPORT __attribute__((visibility("default")))
 #endif
@@ -77,6 +79,7 @@ struct Tag
 
 struct Frame
 {
+    uint64_t written = 0; // when it was last written to, counted over the viewport's frames
     bool hasConstants = false;
     sl::Constants constants{};
     std::map<sl::BufferType, Tag> tags;
@@ -92,6 +95,7 @@ struct Shape
     int flags = 0;
     uint32_t presets[6]{};
     uint32_t roughnessMode = 0;
+    uint32_t numbers = 0; // Numbers::revision
     bool operator==(const Shape& o) const { return std::memcmp(this, &o, sizeof(Shape)) == 0; }
 };
 
@@ -123,11 +127,17 @@ struct Viewport
     uint64_t lastUsed = 0;
     bool logNextEvaluate = false;
     int loggedGuides = 0; // Ray Reconstruction's optional guides the log last named: 1 hit distance, 2 responsivity
+    // the further inputs the log last named, by their place in the tables
+    uint32_t loggedInputs = 0, loggedFgInputs = 0;
+    // by number, which says nothing of their age: an application's numbers
+    // may go back (a presenter started again counts from its own)
     std::map<uint32_t, Frame> frames;
+    uint64_t framesWritten = 0;
     // frame generation: its own feature beside the upscaler's
     NVSDK_NGX_Handle* fgHandle = nullptr;
     uint32_t fgWidth = 0, fgHeight = 0, fgFormat = 0, fgRenderWidth = 0, fgRenderHeight = 0;
     unsigned long long fgFrameId = 0;
+    uint32_t fgNumbers = 0; // Numbers::revision it was made with
     // which generated frame the next evaluate makes (slngxSetGeneratedFrame),
     // the first of one unless told
     uint32_t fgIndex = 1, fgCount = 1;
@@ -142,6 +152,36 @@ struct Viewport
     // NGX refused the last frame: the next one starts its history again,
     // since the frame NGX holds is then two rendered frames old
     bool fgRefused = false;
+};
+
+// The numbers the application gave one viewport's feature (slngxSetNgxNumber).
+struct Number
+{
+    uint32_t type = SLNGX_NUMBER_NONE;
+    bool atCreate = false;
+    union
+    {
+        uint32_t u;
+        int32_t i;
+        float f;
+    } value{};
+    bool said = false; // that it did not come through
+};
+
+struct Numbers
+{
+    std::map<std::string, Number> set;
+    // which change of the ones read as the feature is made was the last, of
+    // all features' (0: none), so that no two are taken for one
+    uint32_t revision = 0;
+    // NGX's parameters for this feature alone, while it has numbers: the
+    // shared ones would hand them to every other, and NGX has no way to take
+    // a name out of an object again
+    NVSDK_NGX_Parameter* params = nullptr;
+    bool used = false; // a call was made with `params`
+    // the ones before, which a feature made with them may still hold:
+    // destroyed once the application frees the feature
+    std::vector<NVSDK_NGX_Parameter*> spent;
 };
 
 // A feature replaced by another: released once the GPU is done with it.
@@ -187,6 +227,9 @@ struct State
     uint64_t issued = 0;
 
     std::map<uint32_t, Viewport> viewports;
+    // by viewport and feature: none, mostly
+    std::map<std::pair<uint32_t, sl::Feature>, Numbers> numbers;
+    uint32_t numberChanges = 0; // Numbers::revision's count
     std::vector<Retired> retired;
     // the events of features released, destroyed only with the device idle
     // (stopNgx): the command buffer that sets one may still run after it is
@@ -394,14 +437,19 @@ void releaseRetiredOf(uint32_t viewport, sl::Feature feature)
     g.retired.swap(kept);
 }
 
+uint32_t idOf(const Viewport& vp)
+{
+    for (auto& [id, v] : g.viewports)
+        if (&v == &vp)
+            return id;
+    return 0;
+}
+
 // Keeps a feature `cmd` replaces until the GPU is done with it. `cmd` is
 // outside a render pass, as NGX needs it.
 void retire(VkCommandBuffer cmd, const Viewport& vp, sl::Feature feature, NVSDK_NGX_Handle* handle)
 {
-    Retired r{handle, g.issued + kReleaseAfterFrames, VK_NULL_HANDLE, 0, feature};
-    for (auto& [id, v] : g.viewports)
-        if (&v == &vp)
-            r.viewport = id;
+    Retired r{handle, g.issued + kReleaseAfterFrames, VK_NULL_HANDLE, idOf(vp), feature};
     VkResult made;
     if (!g.events.empty())
     {
@@ -426,6 +474,14 @@ void retire(VkCommandBuffer cmd, const Viewport& vp, sl::Feature feature, NVSDK_
     g.retired.push_back(r);
 }
 
+void destroyParams(const Numbers& n)
+{
+    for (auto* p : n.spent)
+        NVSDK_NGX_VULKAN_DestroyParameters(p);
+    if (n.params)
+        NVSDK_NGX_VULKAN_DestroyParameters(n.params);
+}
+
 void stopNgx()
 {
     if (!g.started)
@@ -447,6 +503,9 @@ void stopNgx()
             vkDestroyEvent(g.device, e, nullptr);
         events->clear();
     }
+    for (auto& [of, n] : g.numbers)
+        destroyParams(n);
+    g.numbers.clear();
     if (g.params)
         NVSDK_NGX_VULKAN_DestroyParameters(g.params);
     g.params = nullptr;
@@ -472,6 +531,7 @@ void abandonNgx()
     g.retired.clear();
     g.events.clear();
     g.eventsUnset.clear();
+    g.numbers.clear();
     g.params = nullptr;
     g.optimal.clear();
     g.dlssOptimalFailures = g.rrOptimalFailures = Failures{};
@@ -514,6 +574,247 @@ uint32_t maxGenerated()
     if (NVSDK_NGX_FAILED(NVSDK_NGX_Parameter_GetUI(g.params, NVSDK_NGX_DLSSG_Parameter_MultiFrameCountMax, &most)))
         return 1;
     return std::min(std::max(most, 1u), (unsigned int)SLNGX_MULTI_MAX);
+}
+
+// ---- numbers handed to NGX as they are (slngxSetNgxNumber) ----
+
+// The feature's, or null where it has none.
+Numbers* numbersOf(const Viewport& vp, sl::Feature feature)
+{
+    if (g.numbers.empty())
+        return nullptr;
+    auto it = g.numbers.find({idOf(vp), feature});
+    return it == g.numbers.end() ? nullptr : &it->second;
+}
+
+// What a feature's calls are made with: its own parameters, with its numbers
+// written, or the shared ones.
+NVSDK_NGX_Parameter* paramsFor(Numbers* numbers)
+{
+    if (!numbers || numbers->set.empty())
+        return g.params;
+    numbers->used = true;
+    for (auto& [name, n] : numbers->set)
+    {
+        if (n.type == SLNGX_NUMBER_UINT)
+            NVSDK_NGX_Parameter_SetUI(numbers->params, name.c_str(), n.value.u);
+        else if (n.type == SLNGX_NUMBER_INT)
+            NVSDK_NGX_Parameter_SetI(numbers->params, name.c_str(), n.value.i);
+        else
+            NVSDK_NGX_Parameter_SetF(numbers->params, name.c_str(), n.value.f);
+    }
+    return numbers->params;
+}
+
+// After a call: a number that another value was written over never reached
+// NGX. Said once for each.
+void checkNumbers(Numbers* numbers)
+{
+    if (!numbers)
+        return;
+    for (auto& [name, n] : numbers->set)
+    {
+        if (n.said)
+            continue;
+        NVSDK_NGX_Result r;
+        bool same;
+        if (n.type == SLNGX_NUMBER_UINT)
+        {
+            unsigned int v = 0;
+            r = NVSDK_NGX_Parameter_GetUI(numbers->params, name.c_str(), &v);
+            same = v == n.value.u;
+        }
+        else if (n.type == SLNGX_NUMBER_INT)
+        {
+            int v = 0;
+            r = NVSDK_NGX_Parameter_GetI(numbers->params, name.c_str(), &v);
+            same = v == n.value.i;
+        }
+        else
+        {
+            float v = 0;
+            r = NVSDK_NGX_Parameter_GetF(numbers->params, name.c_str(), &v);
+            same = std::memcmp(&v, &n.value.f, sizeof v) == 0;
+        }
+        if (!NVSDK_NGX_FAILED(r) && same)
+            continue;
+        n.said = true;
+        LOG_WARN("sl-ngx: the number %s does not reach NGX: this library or NVIDIA's helper writes it itself", name.c_str());
+    }
+}
+
+// A number as a float, or `otherwise` where it is not set.
+float numberOr(const Numbers* numbers, const char* name, float otherwise)
+{
+    if (!numbers)
+        return otherwise;
+    auto it = numbers->set.find(name);
+    if (it == numbers->set.end())
+        return otherwise;
+    const Number& n = it->second;
+    return n.type == SLNGX_NUMBER_UINT ? (float)n.value.u : n.type == SLNGX_NUMBER_INT ? (float)n.value.i : n.value.f;
+}
+
+// Whether a name is NGX's to say: what it answers before anything was asked
+// of it (what the card can do, its callbacks), and the generated frames'
+// count and place, which slngxSetGeneratedFrame checks against the card's.
+bool ngxSays(NVSDK_NGX_Parameter* fresh, const char* name)
+{
+    for (const char* own : {NVSDK_NGX_DLSSG_Parameter_MultiFrameCountMax, NVSDK_NGX_DLSSG_Parameter_MultiFrameCount,
+             NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex})
+        if (std::strcmp(own, name) == 0)
+            return true;
+    unsigned int u;
+    int i;
+    float f;
+    unsigned long long l;
+    void* p = nullptr;
+    return !NVSDK_NGX_FAILED(NVSDK_NGX_Parameter_GetUI(fresh, name, &u)) ||
+        !NVSDK_NGX_FAILED(NVSDK_NGX_Parameter_GetI(fresh, name, &i)) ||
+        !NVSDK_NGX_FAILED(NVSDK_NGX_Parameter_GetF(fresh, name, &f)) ||
+        !NVSDK_NGX_FAILED(NVSDK_NGX_Parameter_GetULL(fresh, name, &l)) ||
+        (!NVSDK_NGX_FAILED(NVSDK_NGX_Parameter_GetVoidPointer(fresh, name, &p)) && p);
+}
+
+const char* featureName(sl::Feature feature)
+{
+    return feature == sl::kFeatureDLSS_G ? "frame generation" : feature == sl::kFeatureDLSS_RR ? "Ray Reconstruction" : "DLSS";
+}
+
+VkResult setNumber(uint32_t viewport, const SlngxNgxNumber& number)
+{
+    const std::pair<uint32_t, sl::Feature> of{viewport, number.feature};
+    const std::string name = number.name;
+    auto it = g.numbers.find(of);
+    const bool known = it != g.numbers.end() && it->second.set.count(name);
+    if (!known)
+    {
+        // asked of parameters nothing was written to yet
+        NVSDK_NGX_Parameter* fresh = nullptr;
+        const NVSDK_NGX_Result r = NVSDK_NGX_VULKAN_GetCapabilityParameters(&fresh);
+        if (NVSDK_NGX_FAILED(r) || !fresh)
+        {
+            LOG_ERROR("sl-ngx: no NGX parameters for the number %s: %#x", name.c_str(), (unsigned)r);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        const bool says = ngxSays(fresh, name.c_str());
+        if (says)
+            LOG_WARN("sl-ngx: the number %s is NGX's own to say: not set", name.c_str());
+        if (says || number.type == SLNGX_NUMBER_NONE)
+        {
+            NVSDK_NGX_VULKAN_DestroyParameters(fresh);
+            return says ? VK_ERROR_NOT_PERMITTED_KHR : VK_SUCCESS;
+        }
+        it = g.numbers.try_emplace(of).first;
+        if (it->second.params)
+            NVSDK_NGX_VULKAN_DestroyParameters(fresh);
+        else
+            it->second.params = fresh;
+    }
+    Numbers& numbers = it->second;
+    Number n;
+    n.type = number.type;
+    n.atCreate = number.atCreate != 0;
+    if (n.type == SLNGX_NUMBER_FLOAT)
+        n.value.f = number.value.f;
+    else if (n.type == SLNGX_NUMBER_INT)
+        n.value.i = number.value.i;
+    else if (n.type == SLNGX_NUMBER_UINT)
+        n.value.u = number.value.u;
+    const Number before = known ? numbers.set[name] : Number{};
+    if (known && before.type == n.type && before.atCreate == n.atCreate &&
+        std::memcmp(&before.value, &n.value, sizeof n.value) == 0)
+        return VK_SUCCESS;
+    if (n.type == SLNGX_NUMBER_NONE)
+    {
+        // the object goes with the name: the next one starts without it
+        numbers.set.erase(name);
+        NVSDK_NGX_Parameter* next = nullptr;
+        if (!numbers.set.empty() &&
+            (NVSDK_NGX_FAILED(NVSDK_NGX_VULKAN_GetCapabilityParameters(&next)) || !next))
+        {
+            numbers.set[name] = before;
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        if (numbers.used)
+            numbers.spent.push_back(numbers.params);
+        else
+            NVSDK_NGX_VULKAN_DestroyParameters(numbers.params);
+        numbers.params = next;
+        numbers.used = false;
+    }
+    else
+        numbers.set[name] = n;
+    if (n.atCreate || before.atCreate)
+        numbers.revision = ++g.numberChanges;
+    if (n.type == SLNGX_NUMBER_NONE)
+        LOG_INFO("sl-ngx: viewport %u, %s: %s no longer set", viewport, featureName(of.second), name.c_str());
+    else
+        LOG_INFO("sl-ngx: viewport %u, %s: %s set to %g%s", viewport, featureName(of.second), name.c_str(),
+            (double)numberOr(&numbers, name.c_str(), 0), n.atCreate ? ", for the feature made next" : "");
+    return VK_SUCCESS;
+}
+
+// ---- inputs only some applications have ----
+
+// One of Ray Reconstruction's: the tag it comes with, where NVIDIA's helper
+// takes it and its corner (null: NGX takes none, the image's own is meant),
+// the name NGX knows it by.
+struct RrInput
+{
+    sl::BufferType tag;
+    NVSDK_NGX_Resource_VK* NVSDK_NGX_VK_DLSSD_Eval_Params::*image;
+    NVSDK_NGX_Coordinates NVSDK_NGX_VK_DLSSD_Eval_Params::*corner;
+    const char* ngxName;
+    const char* name;
+};
+
+using Rr = NVSDK_NGX_VK_DLSSD_Eval_Params;
+const RrInput kRrInputs[] = {
+    {sl::kBufferTypeBiasCurrentColorHint, &Rr::pInBiasCurrentColorMask, &Rr::InBiasCurrentColorSubrectBase,
+        NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, "current colour bias"},
+    {sl::kBufferTypeTransparencyLayer, &Rr::pInTransparencyLayer, &Rr::InTransparencyLayerSubrectBase,
+        NVSDK_NGX_Parameter_DLSS_TransparencyLayer, "transparency layer"},
+    {sl::kBufferTypeTransparencyLayerOpacity, &Rr::pInTransparencyLayerOpacity,
+        &Rr::InTransparencyLayerOpacitySubrectBase, NVSDK_NGX_Parameter_DLSS_TransparencyLayerOpacity,
+        "transparency layer's opacity"},
+    {sl::kBufferTypeColorBeforeTransparency, &Rr::pInColorBeforeTransparency,
+        &Rr::InColorBeforeTransparencySubrectBase, NVSDK_NGX_Parameter_DLSSD_ColorBeforeTransparency,
+        "colour before transparency"},
+    {sl::kBufferTypeScreenSpaceSubsurfaceScatteringGuide, &Rr::pInScreenSpaceSubsurfaceScatteringGuide,
+        &Rr::InScreenSpaceSubsurfaceScatteringGuideSubrectBase,
+        NVSDK_NGX_Parameter_DLSSD_ScreenSpaceSubsurfaceScatteringGuide, "subsurface scattering guide"},
+    {sl::kBufferTypeColorBeforeScreenSpaceSubsurfaceScattering, &Rr::pInColorBeforeScreenSpaceSubsurfaceScattering,
+        &Rr::InColorBeforeScreenSpaceSubsurfaceScatteringSubrectBase,
+        NVSDK_NGX_Parameter_DLSSD_ColorBeforeScreenSpaceSubsurfaceScattering, "colour before subsurface scattering"},
+    {sl::kBufferTypeColorAfterScreenSpaceSubsurfaceScattering, &Rr::pInColorAfterScreenSpaceSubsurfaceScattering,
+        &Rr::InColorAfterScreenSpaceSubsurfaceScatteringSubrectBase,
+        NVSDK_NGX_Parameter_DLSSD_ColorAfterScreenSpaceSubsurfaceScattering, "colour after subsurface scattering"},
+    {sl::kBufferTypeDepthOfFieldGuide, &Rr::pInDepthOfFieldGuide, &Rr::InDepthOfFieldGuideSubrectBase,
+        NVSDK_NGX_Parameter_DLSSD_DepthOfFieldGuide, "depth of field guide"},
+    {sl::kBufferTypeDisocclusionMask, &Rr::pInDisocclusionMask, &Rr::InDisocclusionMaskSubrectBase,
+        NVSDK_NGX_Parameter_DLSS_DisocclusionMask, "disocclusion mask"},
+    {sl::kBufferTypeSpecularMotionVectors, &Rr::pInMotionVectorsReflections, nullptr,
+        NVSDK_NGX_Parameter_GBuffer_SpecularMvec, "specular motion vectors"},
+    {sl::kBufferTypeParticleHint, &Rr::pInIsParticleMask, nullptr, NVSDK_NGX_Parameter_IsParticleMask, "particle mask"},
+    {sl::kBufferTypeAnimatedTextureHint, &Rr::pInAnimatedTextureMask, nullptr, NVSDK_NGX_Parameter_AnimatedTextureMask,
+        "animated texture mask"},
+};
+constexpr size_t kRrInputCount = sizeof kRrInputs / sizeof kRrInputs[0];
+
+// Says which of these inputs are tagged, once per change.
+void logInputs(uint32_t& logged, uint32_t now, sl::Feature feature, const std::string& names)
+{
+    if (logged == now)
+        return;
+    logged = now;
+    LOG_INFO("sl-ngx: %s's further inputs: %s", featureName(feature), names.empty() ? "none" : names.c_str());
+}
+
+void addName(std::string& names, const char* name)
+{
+    names += names.empty() ? "" : ", ";
+    names += name;
 }
 
 // Whether NGX offers the feature on the device it started on, and why not.
@@ -670,10 +971,23 @@ const Tag* findTag(const std::map<sl::BufferType, Tag>& tags, sl::BufferType typ
 // outside a frame.
 const Frame* latestFrame(Viewport& vp)
 {
-    for (auto it = vp.frames.rbegin(); it != vp.frames.rend(); ++it)
-        if (it->second.hasConstants)
-            return &it->second;
-    return nullptr;
+    const Frame* latest = nullptr;
+    for (auto& [number, f] : vp.frames)
+        if (f.hasConstants && (!latest || f.written > latest->written))
+            latest = &f;
+    return latest;
+}
+
+// The frame of that number, to write to: made if there is none, in place of
+// the one written to longest ago where kFramesKept are kept.
+Frame& frameToWrite(Viewport& vp, uint32_t number)
+{
+    if (vp.frames.size() >= kFramesKept && !vp.frames.count(number))
+        vp.frames.erase(std::min_element(vp.frames.begin(), vp.frames.end(),
+            [](const auto& a, const auto& b) { return a.second.written < b.second.written; }));
+    Frame& f = vp.frames[number];
+    f.written = ++vp.framesWritten;
+    return f;
 }
 
 Result shapeFor(sl::Feature feature, Viewport& vp, const sl::Constants& c, const Tag* colorIn, const Tag* mvec,
@@ -740,6 +1054,8 @@ Result shapeFor(sl::Feature feature, Viewport& vp, const sl::Constants& c, const
             flags &= ~NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
     }
     s.flags = flags;
+    if (const Numbers* n = numbersOf(vp, feature))
+        s.numbers = n->revision;
     return Result::eOk;
 }
 
@@ -757,12 +1073,14 @@ Result create(VkCommandBuffer cmd, Viewport& vp, const Shape& s)
         NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Performance,
         NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraPerformance,
         NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraQuality};
+    Numbers* numbers = numbersOf(vp, s.feature);
+    NVSDK_NGX_Parameter* params = paramsFor(numbers);
     // The parameter object is shared by every feature NGX makes: each
     // creation writes all of both features' hints, the other's as default.
     for (int i = 0; i < 6; i++)
     {
-        NVSDK_NGX_Parameter_SetUI(g.params, kDlssHints[i], rr ? 0u : s.presets[i]);
-        NVSDK_NGX_Parameter_SetUI(g.params, kRrHints[i], rr ? s.presets[i] : 0u);
+        NVSDK_NGX_Parameter_SetUI(params, kDlssHints[i], rr ? 0u : s.presets[i]);
+        NVSDK_NGX_Parameter_SetUI(params, kRrHints[i], rr ? s.presets[i] : 0u);
     }
     auto quality = (NVSDK_NGX_PerfQuality_Value)((uint32_t)s.mode - 1);
     NVSDK_NGX_Handle* handle = nullptr;
@@ -780,15 +1098,15 @@ Result create(VkCommandBuffer cmd, Viewport& vp, const Shape& s)
         p.InPerfQualityValue = quality;
         p.InFeatureCreateFlags = s.flags;
         p.InEnableOutputSubrects = false;
-        r = NGX_VULKAN_CREATE_DLSSD_EXT1(g.device, cmd, 1, 1, &handle, g.params, &p);
+        r = NGX_VULKAN_CREATE_DLSSD_EXT1(g.device, cmd, 1, 1, &handle, params, &p);
     }
     else
     {
         // a Ray Reconstruction made before leaves its mode on the shared
         // parameters (Streamline's DLSS-D plugin resets it on release)
-        NVSDK_NGX_Parameter_SetI(g.params, NVSDK_NGX_Parameter_DLSS_Denoise_Mode, NVSDK_NGX_DLSS_Denoise_Mode_Off);
-        NVSDK_NGX_Parameter_SetUI(g.params, NVSDK_NGX_Parameter_DLSS_Roughness_Mode, 0);
-        NVSDK_NGX_Parameter_SetUI(g.params, NVSDK_NGX_Parameter_Use_HW_Depth, 0);
+        NVSDK_NGX_Parameter_SetI(params, NVSDK_NGX_Parameter_DLSS_Denoise_Mode, NVSDK_NGX_DLSS_Denoise_Mode_Off);
+        NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_DLSS_Roughness_Mode, 0);
+        NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_Use_HW_Depth, 0);
         NVSDK_NGX_DLSS_Create_Params p{};
         p.Feature.InWidth = s.renderWidth;
         p.Feature.InHeight = s.renderHeight;
@@ -797,8 +1115,9 @@ Result create(VkCommandBuffer cmd, Viewport& vp, const Shape& s)
         p.Feature.InPerfQualityValue = quality;
         p.InFeatureCreateFlags = s.flags;
         p.InEnableOutputSubrects = false;
-        r = NGX_VULKAN_CREATE_DLSS_EXT1(g.device, cmd, 1, 1, &handle, g.params, &p);
+        r = NGX_VULKAN_CREATE_DLSS_EXT1(g.device, cmd, 1, 1, &handle, params, &p);
     }
+    checkNumbers(numbers);
     if (NVSDK_NGX_FAILED(r) || !handle)
     {
         logFailure(upscalerFailures(vp, rr), (uint32_t)r, kNotMade, rr ? "Ray Reconstruction" : "DLSS", s.outWidth,
@@ -1041,10 +1360,15 @@ Result evaluateFg(VkCommandBuffer cmd, Viewport& vp, const sl::Constants& c, con
             "and its output handed with the evaluate");
         return Result::eErrorMissingInputParameter;
     }
+    Numbers* numbers = numbersOf(vp, sl::kFeatureDLSS_G);
+    NVSDK_NGX_Parameter* params = paramsFor(numbers);
+    // (one read as the feature is made, changed between a rendered frame's
+    // generated ones, waits for the next)
+    const uint32_t revision = index > 1 ? vp.fgNumbers : numbers ? numbers->revision : 0;
     const auto bExt = extentOf(*back), oExt = extentOf(*out), dExt = extentOf(*depth), mExt = extentOf(*mvec);
     if (!vp.fgHandle || vp.fgWidth != bExt.width || vp.fgHeight != bExt.height ||
         vp.fgFormat != back->resource.nativeFormat || vp.fgRenderWidth != mExt.width ||
-        vp.fgRenderHeight != mExt.height)
+        vp.fgRenderHeight != mExt.height || vp.fgNumbers != revision)
     {
         if (vp.fgHandle)
             retire(cmd, vp, sl::kFeatureDLSS_G, vp.fgHandle);
@@ -1063,13 +1387,13 @@ Result evaluateFg(VkCommandBuffer cmd, Viewport& vp, const sl::Constants& c, con
         // in use, the device to create the feature on must be specified
         // using CreateFeature1()", nvsdk_ngx_vk.h), as the upscalers'
         // _EXT1 helpers do
-        NVSDK_NGX_Parameter_SetUI(g.params, NVSDK_NGX_Parameter_CreationNodeMask, 1);
-        NVSDK_NGX_Parameter_SetUI(g.params, NVSDK_NGX_Parameter_VisibilityNodeMask, 1);
-        NVSDK_NGX_Parameter_SetUI(g.params, NVSDK_NGX_Parameter_Width, p.Width);
-        NVSDK_NGX_Parameter_SetUI(g.params, NVSDK_NGX_Parameter_Height, p.Height);
-        NVSDK_NGX_Parameter_SetUI(g.params, NVSDK_NGX_DLSSG_Parameter_BackbufferFormat, p.NativeBackbufferFormat);
+        NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_CreationNodeMask, 1);
+        NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_VisibilityNodeMask, 1);
+        NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_Width, p.Width);
+        NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_Height, p.Height);
+        NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_DLSSG_Parameter_BackbufferFormat, p.NativeBackbufferFormat);
         NVSDK_NGX_Result r =
-            NVSDK_NGX_VULKAN_CreateFeature1(g.device, cmd, NVSDK_NGX_Feature_FrameGeneration, g.params, &vp.fgHandle);
+            NVSDK_NGX_VULKAN_CreateFeature1(g.device, cmd, NVSDK_NGX_Feature_FrameGeneration, params, &vp.fgHandle);
         if (NVSDK_NGX_FAILED(r) || !vp.fgHandle)
         {
             vp.fgHandle = nullptr;
@@ -1083,6 +1407,7 @@ Result evaluateFg(VkCommandBuffer cmd, Viewport& vp, const sl::Constants& c, con
         vp.fgFormat = back->resource.nativeFormat;
         vp.fgRenderWidth = mExt.width;
         vp.fgRenderHeight = mExt.height;
+        vp.fgNumbers = revision;
         vp.fgFrameId = 0;
         vp.fgRefused = false;
         vp.fgSetMade = 0;
@@ -1103,14 +1428,43 @@ Result evaluateFg(VkCommandBuffer cmd, Viewport& vp, const sl::Constants& c, con
     NVSDK_NGX_Resource_VK outRes = ngxImage(out->resource, true);
     NVSDK_NGX_Resource_VK depthRes = ngxImage(depth->resource, false);
     NVSDK_NGX_Resource_VK mvecRes = ngxImage(mvec->resource, false);
+    const Tag* ui = findTag(tags, sl::kBufferTypeUIColorAndAlpha);
+    const Tag* uiAlpha = findTag(tags, sl::kBufferTypeUIAlpha);
     NVSDK_NGX_VK_DLSSG_Eval_Params e{};
     e.pBackbuffer = &backRes;
-    if (shown && hudless)
+    // (with the interface apart NGX needs it, the backbuffer or not)
+    if (hudless && (shown || ui || uiAlpha))
         e.pHudless = &hudlessRes;
     e.pDepth = &depthRes;
     e.pMVecs = &mvecRes;
     e.pOutputInterpFrame = &outRes;
     NVSDK_NGX_DLSSG_Opt_Eval_Params o{};
+    // the interface apart, where the application has it so: NGX draws it over
+    // a generated frame only where the feature was made for it
+    // ("DLSSG.UserInterfaceRecompositionEnabled", slngxSetNgxNumber)
+    NVSDK_NGX_Resource_VK uiRes{}, uiAlphaRes{};
+    std::string inputs;
+    if (ui)
+    {
+        const auto x = extentOf(*ui);
+        uiRes = ngxImage(ui->resource, false);
+        e.pUI = &uiRes;
+        o.uiSubrectBase = {x.left, x.top};
+        o.uiSubrectSize = {x.width, x.height};
+        addName(inputs, "interface");
+    }
+    if (uiAlpha)
+    {
+        const auto x = extentOf(*uiAlpha);
+        uiAlphaRes = ngxImage(uiAlpha->resource, false);
+        e.pUIAlpha = &uiAlphaRes;
+        o.uiAlphaSubrectBase = {x.left, x.top};
+        o.uiAlphaSubrectSize = {x.width, x.height};
+        addName(inputs, "interface's alpha");
+    }
+    logInputs(vp.loggedFgInputs, (ui ? 1u : 0u) | (uiAlpha ? 2u : 0u), sl::kFeatureDLSS_G, inputs);
+    o.minRelativeLinearDepthObjectSeparation = numberOr(numbers,
+        NVSDK_NGX_DLSSG_Parameter_MinRelativeLinearDepthObjectSeparation, o.minRelativeLinearDepthObjectSeparation);
     std::memcpy(o.cameraViewToClip, &c.cameraViewToClip, sizeof o.cameraViewToClip);
     std::memcpy(o.clipToCameraView, &c.clipToCameraView, sizeof o.clipToCameraView);
     std::memcpy(o.clipToLensClip, &c.clipToLensClip, sizeof o.clipToLensClip);
@@ -1146,6 +1500,12 @@ Result evaluateFg(VkCommandBuffer cmd, Viewport& vp, const sl::Constants& c, con
     o.depthSubrectSize = {dExt.width, dExt.height};
     o.backbufferSubrectBase = {bExt.left, bExt.top};
     o.backbufferSubrectSize = {bExt.width, bExt.height};
+    if (ui || uiAlpha)
+    {
+        const auto x = extentOf(hudless ? *hudless : *back);
+        o.hudLessSubrectBase = {x.left, x.top};
+        o.hudLessSubrectSize = {x.width, x.height};
+    }
     o.outputInterpSubrectBase = {oExt.left, oExt.top};
     o.outputInterpSubrectSize = {oExt.width, oExt.height};
     auto evaluate = [&](uint32_t i, uint32_t n) {
@@ -1155,8 +1515,8 @@ Result evaluateFg(VkCommandBuffer cmd, Viewport& vp, const sl::Constants& c, con
         // counted only once NGX has made all of the rendered frame's: after a
         // refused first evaluate the next one is still the feature's first,
         // with its reset
-        NVSDK_NGX_Parameter_SetULL(g.params, NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, vp.fgFrameId + 1);
-        return NGX_VK_EVALUATE_DLSSG(cmd, vp.fgHandle, g.params, &e, &o);
+        NVSDK_NGX_Parameter_SetULL(params, NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, vp.fgFrameId + 1);
+        return NGX_VK_EVALUATE_DLSSG(cmd, vp.fgHandle, params, &e, &o);
     };
     NVSDK_NGX_Result r = NVSDK_NGX_Result_Success;
     if (index == 1 && vp.fgSetMade)
@@ -1196,7 +1556,8 @@ Result evaluateFg(VkCommandBuffer cmd, Viewport& vp, const sl::Constants& c, con
              NVSDK_NGX_DLSSG_Parameter_OutputDisableInterpolation, NVSDK_NGX_DLSSG_Parameter_CameraViewToClip,
              NVSDK_NGX_DLSSG_Parameter_ClipToCameraView, NVSDK_NGX_DLSSG_Parameter_ClipToLensClip,
              NVSDK_NGX_DLSSG_Parameter_ClipToPrevClip, NVSDK_NGX_DLSSG_Parameter_PrevClipToClip})
-        NVSDK_NGX_Parameter_SetVoidPointer(g.params, name, nullptr);
+        NVSDK_NGX_Parameter_SetVoidPointer(params, name, nullptr);
+    checkNumbers(numbers);
     if (NVSDK_NGX_FAILED(r))
     {
         // the feature is made and kept: eErrorComputeFailed says so, where a
@@ -1517,12 +1878,10 @@ SL_NGX_EXPORT Result slSetConstants(const sl::Constants& values, const sl::Frame
     if (!sameType(values.structType, sl::Constants::s_structType) || values.structVersion < sl::kStructVersion2)
         return Result::eErrorInvalidParameter;
     auto& vp = g.viewports[(uint32_t)viewport];
-    auto& f = vp.frames[(uint32_t)frame];
+    auto& f = frameToWrite(vp, (uint32_t)frame);
     f.constants = values;
     f.constants.next = nullptr;
     f.hasConstants = true;
-    while (vp.frames.size() > kFramesKept)
-        vp.frames.erase(vp.frames.begin());
     return Result::eOk;
 }
 
@@ -1535,7 +1894,7 @@ SL_NGX_EXPORT Result slSetTagForFrame(const sl::FrameToken& frame, const sl::Vie
     if (numResources && !resources)
         return Result::eErrorInvalidParameter;
     auto& vp = g.viewports[(uint32_t)viewport];
-    auto& f = vp.frames[(uint32_t)frame];
+    auto& f = frameToWrite(vp, (uint32_t)frame);
     for (uint32_t i = 0; i < numResources; i++)
     {
         const auto& t = resources[i];
@@ -1562,8 +1921,6 @@ SL_NGX_EXPORT Result slSetTagForFrame(const sl::FrameToken& frame, const sl::Vie
         tag.extent = t.extent;
         f.tags[t.type] = tag;
     }
-    while (vp.frames.size() > kFramesKept)
-        vp.frames.erase(vp.frames.begin());
     return Result::eOk;
 }
 
@@ -1645,6 +2002,17 @@ SL_NGX_EXPORT Result slFreeResources(sl::Feature feature, const sl::ViewportHand
         return Result::eErrorInitNotCalled;
     if (!ours(feature))
         return Result::eErrorFeatureMissing;
+    // its numbers' parameters after the feature itself, below
+    struct Freed
+    {
+        Numbers numbers;
+        ~Freed() { destroyParams(numbers); }
+    } freed;
+    if (auto n = g.numbers.find({(uint32_t)viewport, feature}); n != g.numbers.end())
+    {
+        freed.numbers = std::move(n->second);
+        g.numbers.erase(n);
+    }
     auto it = g.viewports.find((uint32_t)viewport);
     if (it == g.viewports.end())
         return Result::eOk;
@@ -1783,6 +2151,8 @@ SL_NGX_EXPORT Result slEvaluateFeature(sl::Feature feature, const sl::FrameToken
             return r;
     }
     vp.lastUsed = g.issued;
+    Numbers* numbers = numbersOf(vp, feature);
+    NVSDK_NGX_Parameter* params = paramsFor(numbers);
 
     const auto inExt = extentOf(*colorIn), outExt = extentOf(*colorOut), depthExt = extentOf(*depth),
                mvExt = extentOf(*mvec);
@@ -1868,26 +2238,59 @@ SL_NGX_EXPORT Result slEvaluateFeature(sl::Feature feature, const sl::FrameToken
             LOG_INFO("sl-ngx: Ray Reconstruction's optional guides: hit distance %s, responsivity mask %s",
                 hitDistance ? "tagged" : "none", responsivity ? "tagged" : "none");
         }
+        NVSDK_NGX_Resource_VK further[kRrInputCount];
+        uint32_t given = 0;
+        std::string names;
+        for (size_t i = 0; i < kRrInputCount; i++)
+        {
+            const RrInput& in = kRrInputs[i];
+            const Tag* t = findTag(tags, in.tag);
+            if (!t)
+                continue;
+            further[i] = ngxImage(t->resource, false);
+            p.*in.image = &further[i];
+            if (in.corner)
+            {
+                const auto x = extentOf(*t);
+                p.*in.corner = {x.left, x.top};
+            }
+            given |= 1u << i;
+            addName(names, in.name);
+        }
+        logInputs(vp.loggedInputs, given, feature, names);
         p.InPreExposure = vp.dlssd.preExposure;
         p.InExposureScale = vp.dlssd.exposureScale;
         p.InIndicatorInvertXAxis = vp.dlssd.indicatorInvertAxisX == sl::Boolean::eTrue;
         p.InIndicatorInvertYAxis = vp.dlssd.indicatorInvertAxisY == sl::Boolean::eTrue;
         p.pInWorldToViewMatrix = &worldToView.row[0].x;
         p.pInViewToClipMatrix = &viewToClip.row[0].x;
-        nr = NGX_VULKAN_EVALUATE_DLSSD_EXT(cmd, vp.handle, g.params, &p);
+        nr = NGX_VULKAN_EVALUATE_DLSSD_EXT(cmd, vp.handle, params, &p);
         // the shared parameters must not keep pointers to these locals
-        NVSDK_NGX_Parameter_SetVoidPointer(g.params, NVSDK_NGX_Parameter_DLSS_WORLD_TO_VIEW_MATRIX, nullptr);
-        NVSDK_NGX_Parameter_SetVoidPointer(g.params, NVSDK_NGX_Parameter_DLSS_VIEW_TO_CLIP_MATRIX, nullptr);
-        NVSDK_NGX_Parameter_SetVoidPointer(g.params, NVSDK_NGX_Parameter_DiffuseAlbedo, nullptr);
-        NVSDK_NGX_Parameter_SetVoidPointer(g.params, NVSDK_NGX_Parameter_SpecularAlbedo, nullptr);
-        NVSDK_NGX_Parameter_SetVoidPointer(g.params, NVSDK_NGX_Parameter_GBuffer_Normals, nullptr);
-        NVSDK_NGX_Parameter_SetVoidPointer(g.params, NVSDK_NGX_Parameter_GBuffer_Roughness, nullptr);
-        NVSDK_NGX_Parameter_SetVoidPointer(g.params, NVSDK_NGX_Parameter_DLSSD_SpecularHitDistance, nullptr);
-        NVSDK_NGX_Parameter_SetVoidPointer(g.params, NVSDK_NGX_Parameter_DLSSD_ResponsivityMask, nullptr);
+        NVSDK_NGX_Parameter_SetVoidPointer(params, NVSDK_NGX_Parameter_DLSS_WORLD_TO_VIEW_MATRIX, nullptr);
+        NVSDK_NGX_Parameter_SetVoidPointer(params, NVSDK_NGX_Parameter_DLSS_VIEW_TO_CLIP_MATRIX, nullptr);
+        NVSDK_NGX_Parameter_SetVoidPointer(params, NVSDK_NGX_Parameter_DiffuseAlbedo, nullptr);
+        NVSDK_NGX_Parameter_SetVoidPointer(params, NVSDK_NGX_Parameter_SpecularAlbedo, nullptr);
+        NVSDK_NGX_Parameter_SetVoidPointer(params, NVSDK_NGX_Parameter_GBuffer_Normals, nullptr);
+        NVSDK_NGX_Parameter_SetVoidPointer(params, NVSDK_NGX_Parameter_GBuffer_Roughness, nullptr);
+        NVSDK_NGX_Parameter_SetVoidPointer(params, NVSDK_NGX_Parameter_DLSSD_SpecularHitDistance, nullptr);
+        NVSDK_NGX_Parameter_SetVoidPointer(params, NVSDK_NGX_Parameter_DLSSD_ResponsivityMask, nullptr);
+        for (auto& in : kRrInputs)
+            NVSDK_NGX_Parameter_SetVoidPointer(params, in.ngxName, nullptr);
     }
     else
     {
         NVSDK_NGX_VK_DLSS_Eval_Params p{};
+        // how far a pixel's history is to give way to this frame (DLSS guide, 3.15)
+        NVSDK_NGX_Resource_VK biasRes{};
+        const Tag* bias = findTag(tags, sl::kBufferTypeBiasCurrentColorHint);
+        if (bias)
+        {
+            const auto x = extentOf(*bias);
+            biasRes = ngxImage(bias->resource, false);
+            p.pInBiasCurrentColorMask = &biasRes;
+            p.InBiasCurrentColorSubrectBase = {x.left, x.top};
+        }
+        logInputs(vp.loggedInputs, bias ? 1 : 0, feature, bias ? "current colour bias" : "");
         p.Feature.pInColor = &color;
         p.Feature.pInOutput = &output;
         p.pInDepth = &depthRes;
@@ -1907,11 +2310,13 @@ SL_NGX_EXPORT Result slEvaluateFeature(sl::Feature feature, const sl::FrameToken
         p.InExposureScale = vp.dlss.exposureScale;
         p.InIndicatorInvertXAxis = vp.dlss.indicatorInvertAxisX == sl::Boolean::eTrue;
         p.InIndicatorInvertYAxis = vp.dlss.indicatorInvertAxisY == sl::Boolean::eTrue;
-        nr = NGX_VULKAN_EVALUATE_DLSS_EXT(cmd, vp.handle, g.params, &p);
+        nr = NGX_VULKAN_EVALUATE_DLSS_EXT(cmd, vp.handle, params, &p);
+        NVSDK_NGX_Parameter_SetVoidPointer(params, NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, nullptr);
     }
     for (const char* name : {NVSDK_NGX_Parameter_Color, NVSDK_NGX_Parameter_Output, NVSDK_NGX_Parameter_Depth,
              NVSDK_NGX_Parameter_MotionVectors, NVSDK_NGX_Parameter_ExposureTexture})
-        NVSDK_NGX_Parameter_SetVoidPointer(g.params, name, nullptr);
+        NVSDK_NGX_Parameter_SetVoidPointer(params, name, nullptr);
+    checkNumbers(numbers);
     if (NVSDK_NGX_FAILED(nr))
     {
         logFailure(upscalerFailures(vp, rr), (uint32_t)nr, "sl-ngx: NGX evaluate failed: %#x", (unsigned)nr);
@@ -1943,6 +2348,19 @@ SL_NGX_EXPORT VkResult slngxSetGeneratedFrame(uint32_t viewport, uint32_t index,
     vp.fgIndex = index;
     vp.fgCount = count;
     return VK_SUCCESS;
+}
+
+// ---- numbers of NGX's (include/sl_ngx/number.h) ----
+
+SL_NGX_EXPORT VkResult slngxSetNgxNumber(uint32_t viewport, const SlngxNgxNumber* number)
+{
+    if (!number || number->version != SLNGX_NUMBER_VERSION || !number->name || !*number->name ||
+        !ours(number->feature) || number->type > SLNGX_NUMBER_FLOAT)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    std::lock_guard<std::mutex> l(g.lock);
+    if (!g.started)
+        return VK_ERROR_DEVICE_LOST;
+    return setNumber(viewport, *number);
 }
 
 } // extern "C"
