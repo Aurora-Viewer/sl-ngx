@@ -188,6 +188,7 @@ struct LeftSwapchain
     std::vector<VkSemaphore> semaphores; // its presents'
     uint64_t sleepValue = 0;
     bool pending[kSlots][kPresents]{};   // the places whose last present was one of its
+    bool handedOver = false;             // on Windows: it was the oldSwapchain of another
 };
 
 // Reflex's options, kept for every swapchain the presenter makes.
@@ -257,6 +258,9 @@ struct SlngxPresenter
     bool slotLate = false; // the next slot's last copy ran past kReadyTimeoutNs: said once
 
     VkSemaphore sleepSem = VK_NULL_HANDLE;
+    VkSemaphore copySem = VK_NULL_HANDLE; // on Windows: counts the copies done (acquire)
+    uint64_t copies = 0;                  // those submitted
+    bool copyLate = false;                // this frame waited for one in vain
     uint64_t sleepValue = 0; // the last value a Reflex sleep was given (under swapLock)
 
     Door* door = nullptr; // where the application's calls count themselves (Use), once it runs
@@ -398,13 +402,17 @@ void sleepFor(std::chrono::microseconds time)
 #endif
 }
 
-std::mutex gp;                       // guards gCreating, gEnded, gFreeDoors, and what is written to a Door's `in`
+std::mutex gp;                       // guards gCreating, gEnded, gOutOfBand, gFreeDoors, and what is written to a Door's `in`
 std::condition_variable gpCv;
 bool gCreating = false;
 // Presenters ended under the application (slShutdown, a new device): kept
 // until slngxPresenterDestroy, so that their address is not reused while
 // the application still holds the handle.
 std::set<SlngxPresenter*> gEnded;
+// The device's queues the driver was told present out of band. Told again of
+// one, NVIDIA's Windows driver (621.47) no longer holds the FIFO presents of a
+// new swapchain on it to the display (tests/present, `window`).
+std::set<VkQueue> gOutOfBand;
 
 // The way into the running presenter for the application's calls, without a
 // lock: a call counts itself in `calls`, then looks who is `in`; the end takes
@@ -627,9 +635,8 @@ void destroyLeft(SlngxPresenter* p)
     all.erase(std::remove_if(all.begin(), all.end(), over), all.end());
 }
 
-// Destroys a swapchain taken out of p->swapchain (a retired one: it was the
-// oldSwapchain of the one made after it), once the presentation engine is
-// done with its presents and a Reflex sleep the application issued on it
+// Destroys a swapchain taken out of p->swapchain, once the presentation engine
+// is done with its presents and a Reflex sleep the application issued on it
 // is over. Where either is not known to be over, it is kept until it is
 // (destroyLeft) or the presenter ends.
 void retire(SlngxPresenter* p, VkSwapchainKHR sc, std::vector<VkSemaphore>& sems, uint64_t sleepValue)
@@ -661,7 +668,7 @@ void retire(SlngxPresenter* p, VkSwapchainKHR sc, std::vector<VkSemaphore>& sems
 }
 
 // Leaves no swapchain: after a failed remake, whose oldSwapchain Vulkan
-// retired all the same.
+// retired all the same, and on Windows before one is made.
 void dropSwapchain(SlngxPresenter* p)
 {
     VkSwapchainKHR old;
@@ -739,17 +746,33 @@ VkResult makeSwapchain(SlngxPresenter* p)
         p->remake = false;
     }
     VkSurfaceCapabilitiesKHR caps{};
-    VkResult r = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(p->pd, p->desc.surface, &caps);
+    VkExtent2D extent{};
+    auto measure = [&] {
+        VkResult r = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(p->pd, p->desc.surface, &caps);
+        if (r != VK_SUCCESS)
+            return r;
+        extent = caps.currentExtent;
+        if (extent.width == 0xffffffffu)
+        {
+            extent.width = std::clamp(wantW, caps.minImageExtent.width, caps.maxImageExtent.width);
+            extent.height = std::clamp(wantH, caps.minImageExtent.height, caps.maxImageExtent.height);
+        }
+        // minimised: no swapchain until it has a size
+        return extent.width == 0 || extent.height == 0 ? VK_NOT_READY : VK_SUCCESS;
+    };
+    VkResult r = measure();
+#if SLNGX_WINDOWS_PRESENTS
+    // the old swapchain is ended first (its presents waited for, where the
+    // device has present fences), not handed over. The window may have
+    // another size by then
+    if (r == VK_SUCCESS && p->swapchain)
+    {
+        dropSwapchain(p);
+        r = measure();
+    }
+#endif
     if (r != VK_SUCCESS)
         return r;
-    VkExtent2D extent = caps.currentExtent;
-    if (extent.width == 0xffffffffu)
-    {
-        extent.width = std::clamp(wantW, caps.minImageExtent.width, caps.maxImageExtent.width);
-        extent.height = std::clamp(wantH, caps.minImageExtent.height, caps.maxImageExtent.height);
-    }
-    if (extent.width == 0 || extent.height == 0)
-        return VK_NOT_READY; // minimised: no swapchain until it has a size
     uint32_t count = std::max(p->desc.minImageCount ? p->desc.minImageCount : 3u, caps.minImageCount);
     if (caps.maxImageCount)
         count = std::min(count, caps.maxImageCount);
@@ -827,12 +850,24 @@ VkResult makeSwapchain(SlngxPresenter* p)
     }
     ci.clipped = VK_TRUE;
     VkSwapchainKHR sc = VK_NULL_HANDLE;
+#if SLNGX_WINDOWS_PRESENTS
+    // one that was still in use then (retire) is handed over after all: a
+    // window has one swapchain that is not retired
+    for (auto& old : p->leftSwapchains)
+        if (!old.handedOver)
+        {
+            ci.oldSwapchain = old.swapchain;
+            old.handedOver = true;
+        }
+    r = vkCreateSwapchainKHR(p->dev, &ci, nullptr, &sc);
+#else
     {
         // the old swapchain is taken for itself (oldSwapchain is externally synchronised)
         std::lock_guard<std::mutex> l(p->swapLock);
         ci.oldSwapchain = p->swapchain;
         r = vkCreateSwapchainKHR(p->dev, &ci, nullptr, &sc);
     }
+#endif
     if (r != VK_SUCCESS)
     {
         dropSwapchain(p);
@@ -1135,8 +1170,9 @@ void waitEnd(SlngxPresenter* p)
 // lost device; for a newer frame past kBlockedAfter, past kPrompt of a window
 // already blocked; for a pause or the end past kPrompt, at once of a window
 // already blocked; and at kReadyTimeoutNs, so that a frame handed over is
-// released in bounded time with none after it.
-bool waitOn(SlngxPresenter* p)
+// released in bounded time with none after it. `drops`: the frame is given up
+// with the wait.
+bool waitOn(SlngxPresenter* p, bool drops = true)
 {
     std::unique_lock<std::mutex> l(p->m);
     if (p->lost)
@@ -1146,7 +1182,7 @@ bool waitOn(SlngxPresenter* p)
     const uint32_t wait = p->waitingFor;
     const bool known = p->blocked; // (before this wait says so)
     const bool say = waited >= kBlockedAfter && block(p), late = waited >= std::chrono::nanoseconds(kReadyTimeoutNs);
-    if (late)
+    if (late && drops)
         p->windowTimeouts[wait]++;
     const bool on = !late && !(leave && (known || waited >= kPrompt)) &&
         (p->queued.empty() || waited < (known ? kPrompt : kBlockedAfter));
@@ -1190,6 +1226,25 @@ VkResult acquire(SlngxPresenter* p, VkSemaphore semaphore, uint32_t& index)
 {
     waitStart(p, SLNGX_WINDOW_WAIT_IMAGE);
     VkResult r;
+#if SLNGX_WINDOWS_PRESENTS
+    // An image is given before it is free here, and its copy waits for that on
+    // the GPU. So the copy before is waited for, or the copies pile up behind
+    // the window: the application then waits for its images and not in the
+    // hand-over, and what it shows is older. Where that wait is given up, the
+    // frame goes on all the same, and waits for no other copy.
+    VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+    wi.semaphoreCount = 1;
+    wi.pSemaphores = &p->copySem;
+    wi.pValues = &p->copies;
+    r = VK_SUCCESS;
+    while (!p->copyLate && (r = vkWaitSemaphores(p->dev, &wi, 1000000ull)) == VK_TIMEOUT)
+        p->copyLate = !waitOn(p, false);
+    if (r != VK_SUCCESS && r != VK_TIMEOUT)
+    {
+        waitEnd(p);
+        return r;
+    }
+#endif
     for (;;)
     {
         {
@@ -1413,9 +1468,14 @@ VkResult copyOne(SlngxPresenter* p, uint32_t slot, uint32_t h, const SlngxPresen
         return r;
     }
 
-    VkSemaphore signals[2] = {p->copied[index], last ? last->released : VK_NULL_HANDLE};
-    uint64_t signalValues[2] = {0, last ? last->releasedValue : 0};
-    const uint32_t nSignals = last && last->released ? 2 : 1;
+    VkSemaphore signals[3] = {p->copied[index]};
+    uint64_t signalValues[3] = {0};
+    uint32_t nSignals = 1;
+    if (last && last->released)
+        signals[nSignals] = last->released, signalValues[nSignals++] = last->releasedValue;
+#if SLNGX_WINDOWS_PRESENTS
+    signals[nSignals] = p->copySem, signalValues[nSignals++] = p->copies + 1;
+#endif
     VkTimelineSemaphoreSubmitInfo ts{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
     ts.signalSemaphoreValueCount = nSignals;
     ts.pSignalSemaphoreValues = signalValues;
@@ -1438,6 +1498,7 @@ VkResult copyOne(SlngxPresenter* p, uint32_t slot, uint32_t h, const SlngxPresen
         fail(p, r);
         return r;
     }
+    p->copies++;
     if (last)
         releaseSubmitted = true;
     s.timed[h] = p->queries != VK_NULL_HANDLE;
@@ -1731,7 +1792,13 @@ void process(SlngxPresenter* p, const Frame& f)
     wi.pSemaphores = &f.ready;
     wi.pValues = &f.readyValue;
     const auto taken = Clock::now();
-    VkResult r = vkWaitSemaphores(p->dev, &wi, kReadyTimeoutNs);
+    // asked first: the call can take over 1 ms on Windows with nothing to wait
+    // for, which is no wait for the application (paceGate)
+    uint64_t reached = 0;
+    VkResult r = vkGetSemaphoreCounterValue(p->dev, f.ready, &reached);
+    const bool wasReady = r == VK_SUCCESS && reached >= f.readyValue;
+    if (r == VK_SUCCESS && !wasReady)
+        r = vkWaitSemaphores(p->dev, &wi, kReadyTimeoutNs);
     if (r != VK_SUCCESS)
     {
         if (r == VK_TIMEOUT)
@@ -1782,7 +1849,7 @@ void process(SlngxPresenter* p, const Frame& f)
         // for goes for the frames without
         p->generating = f.count > 0;
         remake = p->remake || p->mode != (p->generating ? VK_PRESENT_MODE_FIFO_KHR : p->wantMode);
-        paceGate(p, std::chrono::duration<double, std::milli>(ready - taken).count());
+        paceGate(p, wasReady ? 0 : std::chrono::duration<double, std::milli>(ready - taken).count());
     }
     // reports of earlier presents first: they free timing queue slots
     countShown(p);
@@ -1840,6 +1907,7 @@ void process(SlngxPresenter* p, const Frame& f)
         std::lock_guard<std::mutex> l(p->m);
         p->notPrompt = false;
     }
+    p->copyLate = false;
 
     bool released = false, begun = false;
     // the first at once, each other a step after the one before, counted from
@@ -2038,6 +2106,9 @@ void teardown(SlngxPresenter* p)
         vkDestroyCommandPool(p->dev, p->pool, nullptr);
     if (p->sleepSem && sleepOver)
         vkDestroySemaphore(p->dev, p->sleepSem, nullptr);
+    if (p->copySem)
+        vkDestroySemaphore(p->dev, p->copySem, nullptr);
+    p->copySem = VK_NULL_HANDLE;
     p->queries = VK_NULL_HANDLE;
     p->pool = VK_NULL_HANDLE;
     p->sleepSem = VK_NULL_HANDLE;
@@ -2234,6 +2305,7 @@ void endPresenter()
     SlngxPresenter* p;
     {
         std::lock_guard<std::mutex> l(gp);
+        gOutOfBand.clear();
         p = running();
         if (!p)
             return;
@@ -2249,6 +2321,7 @@ void abandonPresenter()
     SlngxPresenter* p;
     {
         std::lock_guard<std::mutex> l(gp);
+        gOutOfBand.clear();
         p = running();
         if (!p)
             return;
@@ -2452,6 +2525,10 @@ SL_NGX_EXPORT VkResult slngxPresenterCreate(const SlngxPresenterDesc* desc, Slng
     tsi.pNext = &tci;
     if (r == VK_SUCCESS)
         r = vkCreateSemaphore(p->dev, &tsi, nullptr, &p->sleepSem);
+#if SLNGX_WINDOWS_PRESENTS
+    if (r == VK_SUCCESS)
+        r = vkCreateSemaphore(p->dev, &tsi, nullptr, &p->copySem);
+#endif
     // GPU time of the copies, where the queue family keeps timestamps
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(p->pd, &props);
@@ -2474,7 +2551,13 @@ SL_NGX_EXPORT VkResult slngxPresenterCreate(const SlngxPresenterDesc* desc, Slng
         return r;
     }
 #if SLNGX_HAVE_LL2
+    bool tell = false;
     if (p->lowLatency && p->notifyOob)
+    {
+        std::lock_guard<std::mutex> l(gp);
+        tell = gOutOfBand.insert(p->queue).second;
+    }
+    if (tell)
     {
         VkOutOfBandQueueTypeInfoNV oob{VK_STRUCTURE_TYPE_OUT_OF_BAND_QUEUE_TYPE_INFO_NV};
         oob.queueType = VK_OUT_OF_BAND_QUEUE_TYPE_PRESENT_NV;

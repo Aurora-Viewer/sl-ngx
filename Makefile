@@ -23,12 +23,13 @@ check: libsl_ngx.so
 # the library's sources against stand-ins for Vulkan and NGX: no card, no
 # driver and no Vulkan loader. SANITIZE=thread (or address) checks them so.
 comma = ,
-UNIT = tests/unit$(if $(SANITIZE),-$(subst $(comma),-,$(SANITIZE)))
+# WINDOWS=1: with what the presenter does on Windows alone.
+UNIT = tests/unit$(if $(WINDOWS),-windows)$(if $(SANITIZE),-$(subst $(comma),-,$(SANITIZE)))
 unit: $(UNIT)
 	$(UNIT)
 
 $(UNIT): tests/unit.cpp $(SOURCES) src/internal.h $(wildcard include/sl/*.h include/sl_ngx/*.h)
-	$(CXX) -O1 -g -std=c++17 -Wall -Wno-deprecated-declarations $(if $(SANITIZE),-fsanitize=$(SANITIZE)) -pthread \
+	$(CXX) -O1 -g -std=c++17 -Wall -Wno-deprecated-declarations $(if $(SANITIZE),-fsanitize=$(SANITIZE)) $(if $(WINDOWS),-DSLNGX_WINDOWS_PRESENTS=1) -pthread \
 		-Iinclude -I$(DLSS_SDK)/include tests/unit.cpp $(SOURCES) -ldl -o $@
 
 .PHONY: unit

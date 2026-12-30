@@ -21,6 +21,7 @@
 #if __has_include("sl_ngx/number.h")
 #include "sl_ngx/number.h"
 #endif
+#include "../src/internal.h" // SLNGX_WINDOWS_PRESENTS
 
 #include <nvsdk_ngx_vk.h>
 #include <nvsdk_ngx_helpers_vk.h>
@@ -127,6 +128,7 @@ struct Device
     std::set<VkSemaphore> semaphores;
     std::map<VkFence, bool> fences;
     std::map<VkSwapchainKHR, VkPresentModeKHR> swapchains; // not destroyed
+    std::map<VkDevice, VkSwapchainKHR> current; // the surface's one that is not retired
     uint32_t nextImage = 0;
     VkExtent2D extent{0xffffffffu, 0xffffffffu}; // the surface's
     std::vector<VkPresentModeKHR> modes{VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_MAILBOX_KHR,
@@ -139,12 +141,13 @@ struct Device
     bool presentBlocks = false;  // vkQueuePresentKHR does not return
     bool holdPresentFences = false;
     VkResult presentAnswers = VK_SUCCESS;
+    std::atomic<int> askTakesMs{0}, presentTakesMs{0}; // what a semaphore's value and a present take
     bool holdWaiter = false; // a wait for a semaphore by gHeldWaiter's thread does not return
 
     std::vector<Submit> pending;
     std::vector<VkFence> heldFences;
     // called once, from within the presenter's next such call
-    std::function<void()> duringQueueWait, duringCreateSwapchain;
+    std::function<void()> duringQueueWait, duringCreateSwapchain, afterSize;
     void once(std::function<void()>& f)
     {
         std::function<void()> now;
@@ -157,7 +160,8 @@ struct Device
     }
 
     // what was done
-    uint32_t submits = 0, acquires = 0, presents = 0, queueWaits = 0, markers = 0, swapchainsDestroyed = 0;
+    uint32_t submits = 0, acquires = 0, presents = 0, queueWaits = 0, markers = 0, toldOutOfBand = 0, swapchainsDestroyed = 0,
+             swapchainsHandedOver = 0;
     bool inPresent = false, waiterHeld = false;
     VkSwapchainKHR presentedTo = VK_NULL_HANDLE;
     std::vector<std::string> events; // "begin", "present", "end"
@@ -237,6 +241,8 @@ void vkDestroySemaphore(VkDevice, VkSemaphore s, const VkAllocationCallbacks*)
 }
 VkResult vkGetSemaphoreCounterValue(VkDevice, VkSemaphore s, uint64_t* v)
 {
+    if (int ms = dev->askTakesMs)
+        sleepFor(std::chrono::milliseconds(ms));
     std::lock_guard<std::mutex> l(dev->m);
     *v = dev->timeline[s];
     return VK_SUCCESS;
@@ -320,20 +326,27 @@ VkResult vkQueueWaitIdle(VkQueue)
     dev->cv.wait(l, [] { return !dev->queueStuck; });
     return VK_SUCCESS;
 }
-VkResult vkCreateSwapchainKHR(VkDevice, const VkSwapchainCreateInfoKHR* ci, const VkAllocationCallbacks*, VkSwapchainKHR* out)
+VkResult vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR* ci, const VkAllocationCallbacks*, VkSwapchainKHR* out)
 {
     dev->once(dev->duringCreateSwapchain);
     {
         std::lock_guard<std::mutex> l(dev->m);
-        *out = dev->handle<VkSwapchainKHR>();
+        VkSwapchainKHR& current = dev->current[device];
+        const bool inUse = current && current != ci->oldSwapchain;
+        if (inUse || (ci->oldSwapchain && ci->oldSwapchain != current)) // (the second: retired already)
+            return inUse ? VK_ERROR_NATIVE_WINDOW_IN_USE_KHR : VK_ERROR_INITIALIZATION_FAILED;
+        dev->swapchainsHandedOver += current != VK_NULL_HANDLE;
+        *out = current = dev->handle<VkSwapchainKHR>();
         dev->swapchains[*out] = ci->presentMode;
     }
     dev->cv.notify_all();
     return VK_SUCCESS;
 }
-void vkDestroySwapchainKHR(VkDevice, VkSwapchainKHR s, const VkAllocationCallbacks*)
+void vkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR s, const VkAllocationCallbacks*)
 {
     std::lock_guard<std::mutex> l(dev->m);
+    if (dev->current[device] == s)
+        dev->current[device] = VK_NULL_HANDLE;
     dev->swapchains.erase(s);
     dev->swapchainsDestroyed++;
 }
@@ -358,6 +371,8 @@ VkResult vkAcquireNextImageKHR(VkDevice, VkSwapchainKHR, uint64_t, VkSemaphore, 
 }
 VkResult vkQueuePresentKHR(VkQueue, const VkPresentInfoKHR* pi)
 {
+    if (int ms = dev->presentTakesMs)
+        sleepFor(std::chrono::milliseconds(ms));
     std::unique_lock<std::mutex> l(dev->m);
     dev->inPresent = true;
     dev->presentedTo = pi->pSwapchains[0];
@@ -393,6 +408,7 @@ VkResult vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice, VkSurfaceKH
     c->supportedTransforms = c->currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     c->supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     c->supportedUsageFlags = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    dev->once(dev->afterSize);
     return VK_SUCCESS;
 }
 VkResult vkGetPhysicalDeviceSurfacePresentModesKHR(VkPhysicalDevice, VkSurfaceKHR, uint32_t* n, VkPresentModeKHR* out)
@@ -510,7 +526,11 @@ static void setMarker(VkDevice, VkSwapchainKHR, const VkSetLatencyMarkerInfoNV* 
         dev->markers++;
 }
 static void getTimings(VkDevice, VkSwapchainKHR, VkGetLatencyMarkerInfoNV* i) { i->timingCount = 0; }
-static void notifyOob(VkQueue, const VkOutOfBandQueueTypeInfoNV*) {}
+static void notifyOob(VkQueue, const VkOutOfBandQueueTypeInfoNV*)
+{
+    std::lock_guard<std::mutex> l(dev->m);
+    dev->toldOutOfBand++;
+}
 
 PFN_vkVoidFunction vkGetDeviceProcAddr(VkDevice, const char* name)
 {
@@ -1117,6 +1137,109 @@ void oldSwapchainWaitsForItsOwn()
 void oldSwapchainDestroyedLater() { oldSwapchainIsDestroyed(false); }
 void oldSwapchainDestroyedAtTheEnd() { oldSwapchainIsDestroyed(true); }
 
+#if SLNGX_WINDOWS_PRESENTS
+// The old swapchain is ended before the next is made, which gets none handed
+// over, but for one still in use.
+void oldSwapchainIsEndedFirst()
+{
+    Library lib;
+    Presenter p;
+    size_t alive = 9;
+    const auto resize = [&](uint32_t width) {
+        dev->change([&](Device& d) { d.duringCreateSwapchain = [&] { alive = dev->read([](Device& d) { return d.swapchains.size(); }); }; });
+        slngxPresenterResize(p.p, width, 600);
+        const uint64_t n = p.stats().realPresented + 1;
+        CHECK(p.present(1) == VK_SUCCESS);
+        CHECK(p.waitStats([&](auto& s) { return s.realPresented == n; }));
+        CHECK(p.stats().lastError == VK_SUCCESS);
+    };
+    CHECK(p.present(1) == VK_SUCCESS);
+    CHECK(p.waitStats([](auto& s) { return s.realPresented == 1; }));
+    resize(800);
+    CHECK(alive == 0);
+    CHECK(dev->read([](Device& d) { return d.swapchainsHandedOver; }) == 0);
+    dev->change([](Device& d) { d.holdPresentFences = true; });
+    CHECK(p.present(1) == VK_SUCCESS);
+    CHECK(p.waitStats([](auto& s) { return s.realPresented == 3; }));
+    resize(900);
+    CHECK(alive == 1);
+    CHECK(dev->read([](Device& d) { return d.swapchainsHandedOver; }) == 1);
+    dev->change([](Device& d) { d.holdPresentFences = false; });
+    resize(1000);
+    CHECK(alive == 0);
+    CHECK(dev->read([](Device& d) { return d.swapchainsHandedOver; }) == 1);
+}
+
+// The window's size is asked for again once the old swapchain is ended, which
+// takes a while; and where it has none then, the one still in use is handed
+// over to the next that is made.
+void sizeChangesWhileTheOldSwapchainEnds()
+{
+    Library lib;
+    Presenter p;
+    const auto extent = [](uint32_t w, uint32_t h) { dev->change([=](Device& d) { d.extent = {w, h}; }); };
+    const auto shown = [&](uint64_t n) { return p.waitStats([=](auto& s) { return s.realPresented == n; }); };
+    extent(800, 600);
+    slngxPresenterResize(p.p, 800, 600);
+    CHECK(p.present(1) == VK_SUCCESS);
+    CHECK(shown(1));
+    dev->change([&](Device& d) { d.afterSize = [&] { extent(900, 600); }; });
+    slngxPresenterResize(p.p, 810, 600);
+    CHECK(p.present(1) == VK_SUCCESS);
+    CHECK(shown(2));
+    CHECK(p.stats().width == 900);
+    // minimised meanwhile, the old one still in use
+    dev->change([](Device& d) { d.holdPresentFences = true; });
+    CHECK(p.present(1) == VK_SUCCESS);
+    CHECK(shown(3));
+    dev->change([&](Device& d) { d.afterSize = [&] { extent(0, 0); }; });
+    slngxPresenterResize(p.p, 820, 600);
+    CHECK(p.present(1) == VK_SUCCESS);
+    CHECK(p.waitStats([](auto& s) { return s.framesSkipped == 1; }));
+    CHECK(p.stats().lastError == VK_SUCCESS);
+    extent(700, 600);
+    CHECK(p.present(1) == VK_SUCCESS);
+    CHECK(shown(4));
+    CHECK(p.stats().width == 700);
+    CHECK(dev->read([](Device& d) { return d.swapchainsHandedOver; }) == 1);
+    // once only
+    slngxPresenterResize(p.p, 830, 600);
+    CHECK(p.present(1) == VK_SUCCESS);
+    CHECK(shown(5));
+    CHECK(p.stats().lastError == VK_SUCCESS);
+    dev->change([](Device& d) { d.holdPresentFences = false; });
+}
+
+// A copy waits for the one before, so that the frames wait in the queue and
+// not on the GPU; no longer than for an image of the window's, and no frame is lost.
+void copiesWaitForTheOneBefore()
+{
+    Library lib;
+    Presenter p;
+    const auto copies = [] { return dev->read([](Device& d) { return d.acquires; }); };
+    CHECK(p.present(1) == VK_SUCCESS);
+    CHECK(p.waitStats([](auto& s) { return s.realPresented == 1; }));
+    dev->change([](Device& d) { d.queueStuck = true; });
+    CHECK(p.present(1) == VK_SUCCESS);
+    sleepFor(100ms);
+    CHECK(copies() == 3);
+    CHECK(p.window().waitingFor == SLNGX_WINDOW_WAIT_IMAGE);
+    dev->change([](Device& d) { d.queueStuck = false; });
+    CHECK(p.waitStats([](auto& s) { return s.realPresented == 2; }));
+    CHECK(!p.window().blocked);
+    // a copy that does not end: the frame goes on, after one such wait for
+    // all of its copies
+    dev->change([](Device& d) { d.queueStuck = true; });
+    CHECK(p.present(5) == VK_SUCCESS);
+    CHECK(p.waitStats([](auto& s) { return s.realPresented == 3; }, 1800ms));
+    CHECK(p.window().blocked);
+    CHECK(p.window().imageTimeouts == 0);
+    dev->change([](Device& d) { d.queueStuck = false; });
+    CHECK(p.releasedUpTo(3));
+    CHECK(p.stats().framesSkipped == 0);
+}
+#endif
+
 // While a present blocks, a marker waits for it (Vulkan allows one user of a
 // swapchain at a time), and holds up nothing but itself.
 void markerHoldsUpNoOtherCall()
@@ -1205,6 +1328,20 @@ void creationRefused()
     Presenter p;
     CHECK(p.present(1) == VK_SUCCESS);
     CHECK(p.waitStats([](auto& s) { return s.realPresented == 1; }));
+}
+
+// The driver is told once that a queue presents out of band, whatever number
+// of presenters are made on it, and again on another device.
+void toldOutOfBandOnce()
+{
+    Library lib;
+    for (int i = 0; i < 3; i++)
+        Presenter p;
+    CHECK(dev->read([](Device& d) { return d.toldOutOfBand; }) == 1);
+    CHECK(setDevice(1));
+    for (int i = 0; i < 2; i++)
+        Presenter p;
+    CHECK(dev->read([](Device& d) { return d.toldOutOfBand; }) == 2);
 }
 
 // Neither the end of a presenter nor of one left on a replaced device frees
@@ -1800,6 +1937,23 @@ void lateSetsTimeInTheQueue()
     CHECK(pace.queuedMs > 1 && pace.queuedMs < 100);
 }
 
+// Frames that were ready before the presenter took them: it sets the pace,
+// also where it takes a while to learn that they were.
+void paceWithASlowAnswer()
+{
+    Library lib;
+    Presenter p;
+    dev->askTakesMs = 2;
+    dev->presentTakesMs = 5;
+    for (int i = 0; i < 60; i++)
+        CHECK(p.present(1) == VK_SUCCESS);
+    SlngxPresenterPaceStats pace{};
+    pace.version = SLNGX_PACE_VERSION;
+    CHECK(slngxPresenterGetPace(p.p, &pace) == VK_SUCCESS);
+    CHECK(pace.pacing == 1);
+    CHECK(pace.readyWaitMs == 0);
+}
+
 // The set in hand has shown some of its generated frames, and has begun
 // another: that one is shown, those after it are not.
 void lateSetShowsWhatItBegan()
@@ -2069,9 +2223,16 @@ const Test kTests[] = {
     {"an old swapchain destroyed at the end", oldSwapchainDestroyedAtTheEnd},
     {"an old swapchain in use is kept", oldSwapchainInUseIsKept},
     {"an old swapchain waits for its own presents", oldSwapchainWaitsForItsOwn},
+#if SLNGX_WINDOWS_PRESENTS
+    {"an old swapchain ended first", oldSwapchainIsEndedFirst},
+    {"the size changes while an old swapchain ends", sizeChangesWhileTheOldSwapchainEnds},
+    {"a copy waits for the one before", copiesWaitForTheOneBefore},
+#endif
     {"a marker that waits holds up no other call", markerHoldsUpNoOtherCall},
     {"the end waits for calls under way", endWaitsForTheMarker},
     {"a creation refused", creationRefused},
+    {"the pace with a slow answer", paceWithASlowAnswer},
+    {"a queue told once that it presents out of band", toldOutOfBandOnce},
     {"the end waits for a sleep under way", endWaitsForASleepUnderWay},
     {"a replaced device's end waits for a sleep", replacedEndWaitsForASleep},
     {"a late set is shown whole", lateSetIsShownWhole},

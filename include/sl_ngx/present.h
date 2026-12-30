@@ -120,6 +120,8 @@ typedef struct SlngxPresenterStats
 // running already, or no such graphics queue able to present to the surface.
 // VK_ERROR_FEATURE_NOT_PRESENT: the surface's images cannot be copied to.
 // VK_ERROR_FORMAT_NOT_SUPPORTED: the format or colour space.
+// VK_NOT_READY: the window has no size (minimised, on Windows): try again
+// once it has one. A presenter made before that stays, and presents again.
 // Any other: what Vulkan returned.
 VkResult slngxPresenterCreate(const SlngxPresenterDesc* desc, SlngxPresenter** presenter);
 
@@ -221,6 +223,8 @@ VkResult slngxPresenterGetPace(SlngxPresenter* presenter, SlngxPresenterPaceStat
 // - for a pause or the end, once it has lasted 100 ms, or at once of a window
 //   blocked before it;
 // - with none of these, once it has lasted 1 s.
+// (On Windows an image comes at once and the presenter waits for the copy
+// before instead, as long as that. The frame is not dropped then: it goes on.)
 // `blocked` ends after eight frames in a row presented without a wait of
 // 100 ms. Meanwhile an application does best to render a frame
 // for the window only once the presenter has released every one before it

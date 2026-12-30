@@ -28,3 +28,19 @@ else()
     target_link_options(sl_ngx PRIVATE -Wl,--exclude-libs,ALL
         -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/exports.map -Wl,--no-undefined)
 endif()
+
+# The tests: tests/unit (stand-ins for Vulkan and NGX, no card), tests/layout,
+# and on Windows tests/present (a window of its own; elsewhere: Makefile, SDL3).
+option(SLNGX_TESTS "build the tests" OFF)
+if(SLNGX_TESTS)
+    add_executable(unit tests/unit.cpp src/sl_ngx.cpp src/presenter.cpp)
+    target_include_directories(unit PRIVATE include ${DLSS_SDK}/include ${Vulkan_INCLUDE_DIRS})
+    target_link_libraries(unit PRIVATE Threads::Threads)
+    add_executable(layout tests/layout.cpp)
+    target_include_directories(layout PRIVATE include ${Vulkan_INCLUDE_DIRS})
+    if(WIN32)
+        add_executable(present tests/present.cpp)
+        target_include_directories(present PRIVATE include)
+        target_link_libraries(present PRIVATE sl_ngx Vulkan::Vulkan)
+    endif()
+endif()

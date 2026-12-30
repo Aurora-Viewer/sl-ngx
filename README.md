@@ -39,13 +39,16 @@ headers lack them (without `VK_NV_low_latency2`, no Reflex or PCL).
 make DLSS_SDK=/path/to/DLSS
 make check DLSS_SDK=/path/to/DLSS
 make unit DLSS_SDK=/path/to/DLSS   # the library against stand-ins for Vulkan and NGX: no GPU, no driver
+make unit WINDOWS=1 DLSS_SDK=/path/to/DLSS   # the same with what the presenter does on Windows alone
 ```
 
 CMake works too (`cmake -B build -DDLSS_SDK=/path/to/DLSS && cmake --build build`).
 It also has a Windows (MSVC) recipe that builds `sl_ngx.dll` against the
-SDK's `nvsdk_ngx_d.lib`. `tests/layout`, `tests/unit`, and `tests/smoke` on an
-RTX 4080 pass there, built with `cl` by hand. The presenter in a window has
-not been tried there.
+SDK's `nvsdk_ngx_d.lib`. `tests/layout` and `tests/unit` pass there, and
+`tests/smoke` and `tests/present` on an RTX 4080 (one generated frame) with a
+60 Hz screen. The one application that has presented through it there so far is
+a development build of Aurora Viewer.
+`-DSLNGX_TESTS=ON` builds the tests but for `smoke`.
 
 Put `libsl_ngx.so` in a folder together with the SDK's
 `lib/Linux_x86_64/rel/libnvidia-ngx-dlss.so.*`. NGX loads the models from
@@ -90,6 +93,8 @@ tests/present blocked   # only a window that takes no frames
 tests/present hidden    # only a window whose presents are not shown
 tests/present late      # only a Reflex sleep and a copy that do not end in time
 tests/present choices   # only the hook around each present, and the present modes
+tests/present window    # Windows: only the window minimised, maximised, resized, and a presenter made meanwhile or later
+tests/present drag 100  # Windows: only quick changes of size, 100 rounds
 # when the display showed each present, from an application that runs with a library built with -DSLNGX_PACING_LOG:
 # SLNGX_PACING_LOG=/tmp/pacing.log the-application; tests/pacing.py /tmp/pacing.log 120
 ```

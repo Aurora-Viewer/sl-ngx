@@ -10,6 +10,8 @@
 //   tests/present hidden
 //   tests/present late
 //   tests/present choices
+//   tests/present window          (Windows)
+//   tests/present drag [rounds] [plain]   (Windows; plain: no extension but VK_NV_low_latency2)
 // Runs: Reflex off; a window that takes no frames, then takes them again
 // (the acquire answers VK_NOT_READY from this test's own
 // vkAcquireNextImageKHR; "blocked" runs only this); a window whose presents
@@ -37,18 +39,22 @@
 // report is not reached).
 // Exit 0: every check held and the validation layer reported no error.
 // Exit 2: no NVIDIA device or not supported here.
+#ifdef _WIN32
+#include "win32.h" // a window without SDL, and dlsym
+#else
 #include <vulkan/vulkan.h>
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
+
+#include <dlfcn.h>
+#endif
 
 #include "sl/sl.h"
 #include "sl/sl_helpers_vk.h"
 #include "sl/sl_pcl.h"
 #include "sl/sl_reflex.h"
 #include "sl_ngx/present.h"
-
-#include <dlfcn.h>
 
 #include <algorithm>
 #include <atomic>
@@ -393,7 +399,7 @@ void print(const char* when, const SlngxPresenterStats& s)
         s.lastError);
 }
 
-SlngxPresenter* makePresenter(const Gpu& g, VkSurfaceKHR surface, uint32_t bits)
+VkResult createPresenter(const Gpu& g, VkSurfaceKHR surface, uint32_t bits, SlngxPresenter** p)
 {
     SlngxPresenterDesc d{SLNGX_PRESENTER_VERSION};
     d.surface = surface;
@@ -404,8 +410,13 @@ SlngxPresenter* makePresenter(const Gpu& g, VkSurfaceKHR surface, uint32_t bits)
     d.height = H;
     d.format = VK_FORMAT_B8G8R8A8_UNORM;
     d.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    return slngxPresenterCreate(&d, p);
+}
+
+SlngxPresenter* makePresenter(const Gpu& g, VkSurfaceKHR surface, uint32_t bits)
+{
     SlngxPresenter* p = nullptr;
-    VK(slngxPresenterCreate(&d, &p));
+    VK(createPresenter(g, surface, bits, &p));
     return p;
 }
 
@@ -954,6 +965,114 @@ void choices(const Gpu& g, VkSurfaceKHR surface, Run& run)
     slngxPresenterDestroy(p);
 }
 
+#ifdef _WIN32
+// What Windows does to a window without the application's word: minimised
+// (a surface of 0x0, which no swapchain may have), back again, dragged to
+// another size, maximised.
+void desktopWindow(const Gpu& g, VkSurfaceKHR surface, Run& run, HWND win)
+{
+    SlngxPresenter* p = makePresenter(g, surface, g.presenterBits);
+    const auto go = [&](int n, const char* what) {
+        const auto a = stats(p);
+        const auto t0 = std::chrono::steady_clock::now();
+        double longest = 0;
+        for (int i = 0; i < n; i++)
+        {
+            const auto t = std::chrono::steady_clock::now();
+            run.frame(p, true);
+            longest = std::max(longest, msSince(t));
+        }
+        const double ms = msSince(t0);
+        waitValue(g, run.released, run.n);
+        const auto b = stats(p);
+        std::printf("  %s: %d frames in %.0f ms, the longest %.1f; presented %llu, skipped %llu, swapchains %u, %ux%u, error %d\n",
+            what, n, ms, longest, (unsigned long long)(b.realPresented - a.realPresented),
+            (unsigned long long)(b.framesSkipped - a.framesSkipped), b.swapchainsMade - a.swapchainsMade, b.width, b.height,
+            b.lastError);
+        return b.realPresented - a.realPresented;
+    };
+    const auto client = [&] {
+        RECT r;
+        GetClientRect(win, &r);
+        const auto s = stats(p);
+        return s.width == (uint32_t)r.right && s.height == (uint32_t)r.bottom;
+    };
+    check(go(60, "shown") >= 58, "window: every frame presented");
+    ShowWindow(win, SW_MINIMIZE);
+    check(go(60, "minimised") == 0 && stats(p).lastError == VK_SUCCESS, "window: minimised, nothing presented and no error");
+    ShowWindow(win, SW_RESTORE);
+    check(go(60, "restored") >= 50 && client(), "window: presents again once it is back, at its size");
+    ShowWindow(win, SW_MINIMIZE);
+    go(5, "minimised again");
+    VK(slngxPresenterPause(p));
+    slngxPresenterResume(p);
+    ShowWindow(win, SW_RESTORE);
+    check(go(60, "restored after a pause") >= 50 && client(), "window: the same with a pause while minimised");
+    for (int i = 0; i < 40; i++)
+    {
+        SDL_SetWindowSize(win, W + 8 * i, H + 4 * i); // no slngxPresenterResize: the driver's word alone
+        run.frame(p, true);
+    }
+    check(go(30, "dragged") >= 25 && client(), "window: dragged to another size, the swapchain follows");
+    ShowWindow(win, SW_MAXIMIZE);
+    check(go(30, "maximised") >= 25 && client(), "window: maximised");
+    ShowWindow(win, SW_RESTORE);
+    go(30, "normal again");
+    check(stats(p).lastError == VK_SUCCESS || stats(p).lastError == VK_ERROR_OUT_OF_DATE_KHR, "window: no error is left");
+    slngxPresenterDestroy(p);
+    ShowWindow(win, SW_MINIMIZE);
+    SDL_PumpEvents();
+    p = nullptr;
+    const VkResult made = createPresenter(g, surface, g.presenterBits, &p);
+    check(made == VK_NOT_READY && !p, "window: none is made while minimised, VK_NOT_READY");
+    ShowWindow(win, SW_RESTORE);
+    SDL_PumpEvents();
+    p = makePresenter(g, surface, g.presenterBits);
+    check(go(60, "made once it is back") >= 50 && client(), "window: one made once it is back presents");
+    // two presents a frame, each for one refresh of the screen: not the first
+    // presenter on this window and queue
+    DEVMODEA screen{};
+    screen.dmSize = sizeof(screen);
+    if (EnumDisplaySettingsA(nullptr, ENUM_CURRENT_SETTINGS, &screen) && screen.dmDisplayFrequency > 1)
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        go(60, "and then");
+        const double ms = msSince(t0) / 60, held = 2000.0 / screen.dmDisplayFrequency;
+        std::printf("  %.2f ms a frame, two refreshes are %.2f\n", ms, held);
+        check(ms > held * 0.8, "window: a later presenter is held to the screen's rate");
+    }
+    slngxPresenterDestroy(p);
+}
+
+// Dragged to another size again and again, a swapchain for each: a driver that
+// is given the old one may show a frame or two a second from then on, until
+// the application presents nothing for seconds.
+void drags(const Gpu& g, VkSurfaceKHR surface, Run& run, HWND win, int rounds, uint32_t bits)
+{
+    SlngxPresenter* p = makePresenter(g, surface, bits);
+    double slowest = 0;
+    int done = 0;
+    const auto start = std::chrono::steady_clock::now();
+    while (done < rounds && slowest < 100)
+    {
+        for (int i = 0; i < 40; i++)
+        {
+            SDL_SetWindowSize(win, W + 8 * i, H + 4 * i);
+            run.frame(p, true);
+        }
+        const auto t = std::chrono::steady_clock::now();
+        for (int i = 0; i < 6; i++)
+            run.frame(p, true);
+        slowest = std::max(slowest, msSince(t) / 6);
+        done++;
+    }
+    std::printf("  %d drags in %.0f s, %u swapchains, %.1f ms a frame after the slowest\n", done, msSince(start) / 1000,
+        stats(p).swapchainsMade, slowest);
+    check(slowest < 100, "drags: the frame rate is back after each");
+    slngxPresenterDestroy(p);
+}
+#endif
+
 } // namespace
 
 // The library's calls come here first (the executable's symbols do), and go
@@ -1016,8 +1135,24 @@ int main(int argc, char** argv)
     const bool hiddenMode = argc > 1 && !std::strcmp(argv[1], "hidden");
     const bool lateMode = argc > 1 && !std::strcmp(argv[1], "late");
     const bool choicesMode = argc > 1 && !std::strcmp(argv[1], "choices");
-    const bool part = blockedMode || hiddenMode || lateMode || choicesMode;
+    const bool windowMode = argc > 1 && !std::strcmp(argv[1], "window"); // Windows only
+    const bool dragMode = argc > 1 && !std::strcmp(argv[1], "drag");       // the same; "drag 200": so many rounds
+    const bool part = blockedMode || hiddenMode || lateMode || choicesMode || windowMode || dragMode;
     const int frames = argc > 1 && !swapMode && !part ? std::atoi(argv[1]) : 240;
+#ifdef _WIN32
+    if (takeImport("vkAcquireNextImageKHR", (void*)vkAcquireNextImageKHR) +
+            takeImport("vkQueuePresentKHR", (void*)vkQueuePresentKHR) +
+            takeImport("vkWaitSemaphores", (void*)vkWaitSemaphores) +
+            takeImport("vkWaitForFences", (void*)vkWaitForFences) +
+            takeImport("vkQueueWaitIdle", (void*)vkQueueWaitIdle) != 5)
+        return 1;
+#else
+    if (windowMode || dragMode)
+    {
+        std::fprintf(stderr, "%s: on Windows only\n", argv[1]);
+        return 2;
+    }
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO))
     {
         std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
@@ -1327,6 +1462,23 @@ int main(int argc, char** argv)
     }
     if (!part || choicesMode)
         choices(g, surface, run);
+#ifdef _WIN32
+    if (!part || windowMode)
+    {
+        desktopWindow(g, surface, run, win);
+        SDL_SetWindowSize(win, W, H);
+        SDL_PumpEvents();
+    }
+    if (!part || dragMode)
+    {
+        const bool plain = dragMode && !std::strcmp(argv[argc - 1], "plain");
+        const int rounds = dragMode && argc > 2 ? std::atoi(argv[2]) : 0;
+        drags(g, surface, run, win, rounds > 0 ? rounds : 25,
+            plain ? g.presenterBits & SLNGX_DEVICE_LOW_LATENCY2 : g.presenterBits);
+        SDL_SetWindowSize(win, W, H);
+        SDL_PumpEvents();
+    }
+#endif
     if (part)
     {
         std::printf("%d failure(s), %d validation error(s)\n", failures, (int)validationErrors);
@@ -1682,8 +1834,15 @@ int main(int argc, char** argv)
         // a pause drops a frame the presenter has not taken up yet
         waitValue(g, run.released, run.n);
         VK(slngxPresenterPause(p));
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        // (the driver's report can take over a second on Windows)
+        const auto from = std::chrono::steady_clock::now();
         auto sc = stats(p);
+        while (sc.generatedShown + sc.realShown == 0 && msSince(from) < 2000)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            sc = stats(p);
+        }
+        std::printf("  the first shown count after %.0f ms\n", msSince(from));
         print("one frame, then stats", sc);
         check(sc.generatedShown + sc.realShown > 0, "present timing: the shown counts come in without a next frame");
         slngxPresenterResume(p);
