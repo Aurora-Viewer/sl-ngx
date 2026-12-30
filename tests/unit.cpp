@@ -141,6 +141,7 @@ struct Device
     bool presentBlocks = false;  // vkQueuePresentKHR does not return
     bool holdPresentFences = false;
     VkResult presentAnswers = VK_SUCCESS;
+    std::atomic<int> askTakesMs{0}, presentTakesMs{0}; // what a semaphore's value and a present take
     bool holdWaiter = false; // a wait for a semaphore by gHeldWaiter's thread does not return
 
     std::vector<Submit> pending;
@@ -240,6 +241,8 @@ void vkDestroySemaphore(VkDevice, VkSemaphore s, const VkAllocationCallbacks*)
 }
 VkResult vkGetSemaphoreCounterValue(VkDevice, VkSemaphore s, uint64_t* v)
 {
+    if (int ms = dev->askTakesMs)
+        sleepFor(std::chrono::milliseconds(ms));
     std::lock_guard<std::mutex> l(dev->m);
     *v = dev->timeline[s];
     return VK_SUCCESS;
@@ -368,6 +371,8 @@ VkResult vkAcquireNextImageKHR(VkDevice, VkSwapchainKHR, uint64_t, VkSemaphore, 
 }
 VkResult vkQueuePresentKHR(VkQueue, const VkPresentInfoKHR* pi)
 {
+    if (int ms = dev->presentTakesMs)
+        sleepFor(std::chrono::milliseconds(ms));
     std::unique_lock<std::mutex> l(dev->m);
     dev->inPresent = true;
     dev->presentedTo = pi->pSwapchains[0];
@@ -1932,6 +1937,23 @@ void lateSetsTimeInTheQueue()
     CHECK(pace.queuedMs > 1 && pace.queuedMs < 100);
 }
 
+// Frames that were ready before the presenter took them: it sets the pace,
+// also where it takes a while to learn that they were.
+void paceWithASlowAnswer()
+{
+    Library lib;
+    Presenter p;
+    dev->askTakesMs = 2;
+    dev->presentTakesMs = 5;
+    for (int i = 0; i < 60; i++)
+        CHECK(p.present(1) == VK_SUCCESS);
+    SlngxPresenterPaceStats pace{};
+    pace.version = SLNGX_PACE_VERSION;
+    CHECK(slngxPresenterGetPace(p.p, &pace) == VK_SUCCESS);
+    CHECK(pace.pacing == 1);
+    CHECK(pace.readyWaitMs == 0);
+}
+
 // The set in hand has shown some of its generated frames, and has begun
 // another: that one is shown, those after it are not.
 void lateSetShowsWhatItBegan()
@@ -2209,6 +2231,7 @@ const Test kTests[] = {
     {"a marker that waits holds up no other call", markerHoldsUpNoOtherCall},
     {"the end waits for calls under way", endWaitsForTheMarker},
     {"a creation refused", creationRefused},
+    {"the pace with a slow answer", paceWithASlowAnswer},
     {"a queue told once that it presents out of band", toldOutOfBandOnce},
     {"the end waits for a sleep under way", endWaitsForASleepUnderWay},
     {"a replaced device's end waits for a sleep", replacedEndWaitsForASleep},

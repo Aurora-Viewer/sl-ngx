@@ -1792,7 +1792,13 @@ void process(SlngxPresenter* p, const Frame& f)
     wi.pSemaphores = &f.ready;
     wi.pValues = &f.readyValue;
     const auto taken = Clock::now();
-    VkResult r = vkWaitSemaphores(p->dev, &wi, kReadyTimeoutNs);
+    // asked first: the call can take over 1 ms on Windows with nothing to wait
+    // for, which is no wait for the application (paceGate)
+    uint64_t reached = 0;
+    VkResult r = vkGetSemaphoreCounterValue(p->dev, f.ready, &reached);
+    const bool wasReady = r == VK_SUCCESS && reached >= f.readyValue;
+    if (r == VK_SUCCESS && !wasReady)
+        r = vkWaitSemaphores(p->dev, &wi, kReadyTimeoutNs);
     if (r != VK_SUCCESS)
     {
         if (r == VK_TIMEOUT)
@@ -1843,7 +1849,7 @@ void process(SlngxPresenter* p, const Frame& f)
         // for goes for the frames without
         p->generating = f.count > 0;
         remake = p->remake || p->mode != (p->generating ? VK_PRESENT_MODE_FIFO_KHR : p->wantMode);
-        paceGate(p, std::chrono::duration<double, std::milli>(ready - taken).count());
+        paceGate(p, wasReady ? 0 : std::chrono::duration<double, std::milli>(ready - taken).count());
     }
     // reports of earlier presents first: they free timing queue slots
     countShown(p);
