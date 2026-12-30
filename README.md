@@ -46,7 +46,8 @@ CMake works too (`cmake -B build -DDLSS_SDK=/path/to/DLSS && cmake --build build
 It also has a Windows (MSVC) recipe that builds `sl_ngx.dll` against the
 SDK's `nvsdk_ngx_d.lib`. `tests/layout` and `tests/unit` pass there, and
 `tests/smoke` and `tests/present` on an RTX 4080 (one generated frame) with a
-60 Hz screen. No application has presented through it there yet.
+60 Hz screen. The one application that has presented through it there so far is
+a development build of Aurora Viewer.
 `-DSLNGX_TESTS=ON` builds the tests but for `smoke`.
 
 Put `libsl_ngx.so` in a folder together with the SDK's
